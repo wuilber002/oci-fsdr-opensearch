@@ -1,94 +1,217 @@
 Multi-follower implementation plan
 ==================================
 
-Status: deferred for future implementation.
+Status: planned on branch ``feature/multi-follower-topology``.
 
 Objective
 ---------
 
-Extend the controller from its current two-cluster active/passive model to a
-single writable primary with one or more CCR followers. The dashboard must
-always display the observed primary as the leftmost cluster, followed by every
-follower on its right, independently of configured or discovery order.
+Evolve the controller from one fixed active/passive pair into a topology with
+one writable primary and one or more CCR followers, while retaining full
+compatibility with the existing one-primary/one-follower (``1:1``) deployment.
+The controller must keep one coherent DR cycle, independently of how many
+followers are present.
 
-Current boundary
-----------------
+Accepted design decisions
+-------------------------
 
-The current configuration, lab, discovery, state and recovery commands model
-the fixed aliases ``a`` and ``b``. Switchover promotes the only follower and
-``reprotect`` rebuilds the former primary as its only follower. This is an
-intentional two-site workflow; it cannot safely be generalized by merely
-adding more dashboard cards.
+Cluster identity
+~~~~~~~~~~~~~~~~
 
-Target model
-------------
+* Each configured cluster receives an immutable short key: ``a``, ``b``,
+  ``c``, ``d`` and so on. The key is an internal identity only; it never
+  means primary or follower.
+* The OCI OpenSearch cluster OCID is the immutable external identity. Names,
+  endpoints and observed roles may change independently of it.
+* Inventory determines the current primary and the follower set. After a
+  promotion, the keys do not change: for example, ``c`` can become primary
+  and ``a``/``b`` can become followers.
 
-* Persist a collection of clusters with stable IDs, names, endpoints,
-  credentials and observed roles.
-* Persist, for every protected index, the leader and the replication health,
-  checkpoints and UUIDs for each follower.
-* Treat the topology as a directed fan-out: one primary can protect one or
-  more followers. Bidirectional CCR remains unsupported.
-* Select the promotion target explicitly for switchover and failover. Never
-  infer it from configuration order.
-* After promotion, rebuild the declared follower set deliberately, including
-  the former primary only when it is available and eligible to rejoin.
+Promotion target and compatibility
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``validate-switchover``, ``switchover`` and ``failover`` accept
+  ``target_cluster_ocid``.
+* In a ``1:N`` topology, a target OCID is mandatory. The controller rejects
+  an omitted, unknown, primary, unreachable or ineligible target.
+* In a ``1:1`` topology, omitting the target remains supported for existing
+  automation. When supplied, it must identify the sole follower.
+* The target is persisted at DR-cycle creation and cannot change on resume.
+  Every destructive action records the source, selected target and affected
+  remaining followers.
+
+FSDR authorization
+~~~~~~~~~~~~~~~~~~
+
+* A request issued by the FSDR workflow is the operational authorization for
+  the selected action. The external payload no longer needs decorative
+  ``source_fenced`` and ``accept_data_loss`` flags that are always true.
+* For compatibility, the API may accept legacy flags during migration but must
+  not require them for FSDR-originated failover.
+* The controller still enforces technical anti-split-brain protection: if the
+  old primary responds, it blocks writes itself before promotion. If it is
+  unreachable, the persisted cycle records that fencing could not be
+  verified, that emergency authorization came from FSDR, and that data loss
+  was accepted by initiating the emergency action.
+
+Target topology
+---------------
+
+.. code-block:: text
+
+    Before promotion
+
+      a (primary, writable) ──CCR──> b (follower)
+                            └─CCR──> c (follower)
+                            └─CCR──> d (follower)
+
+    Promote c
+
+      c (primary, writable) ──CCR──> a (rebuilt follower)
+                            ├─CCR──> b (rebuilt follower)
+                            └─CCR──> d (rebuilt follower)
+
+CCR is a directed fan-out. Bidirectional active/active replication is outside
+scope. A promoted target is the only writable cluster. Every other protected
+cluster must be write-blocked until it is reconstructed as a follower.
+
+Proposed command interface
+--------------------------
+
+The API and ``fsdr-job.sh`` retain the present command names. Target selection
+is JSON input so the workflow can pass the OCI OCID directly::
+
+    fsdr-job.sh validate-switchover \
+      '{"target_cluster_ocid":"ocid1.opensearchcluster.oc1..."}'
+    fsdr-job.sh switchover \
+      '{"target_cluster_ocid":"ocid1.opensearchcluster.oc1..."}'
+    fsdr-job.sh failover \
+      '{"target_cluster_ocid":"ocid1.opensearchcluster.oc1..."}'
+
+For ``1:1``, the current commands without payload remain valid. ``reprotect``
+uses the target frozen in the active DR cycle and therefore needs no target
+argument.
+
+Recovery behavior
+-----------------
+
+Planned switchover
+~~~~~~~~~~~~~~~~~~
+
+#. Inventory records leader/follower evidence for every protected index on
+   every follower.
+#. Validate switchover validates the explicitly selected target, reverse CCR
+   connectivity, UUIDs, markers, health and RPO. It also reports the state of
+   every non-target follower.
+#. Switchover blocks writes on the current primary, waits for final CCR sync
+   only on the selected target, stops CCR there and enables writes there.
+#. The selected target becomes the sole primary. The previous primary and all
+   remaining followers are treated as recovery members pending rebuild.
+#. Post-switchover validates the promoted target and confirms every recovery
+   member is protected from unintended writes.
+#. Reprotect recreates a directed CCR relation from the new primary to each
+   intended follower. It saves durable progress per follower and per index,
+   permitting a safe resume after interruption.
+
+Emergency failover
+~~~~~~~~~~~~~~~~~~
+
+#. FSDR submits failover with its chosen target OCID; this starts an emergency
+   DR cycle and records the authorization and data-loss acceptance.
+#. The controller attempts to fence the former primary if it can reach it.
+   Otherwise it records the unverified fencing condition and proceeds only as
+   an authorized emergency flow.
+#. The selected follower is promoted. Its recorded checkpoint/RPO is retained
+   as evidence for the failover decision.
+#. Reprotect follows the same fan-out reconstruction model as planned
+   switchover once service is restored.
 
 Implementation phases
 ---------------------
 
-1. **Read-only multi-cluster discovery and dashboard**
+1. **Stable cluster registry and backward-compatible configuration**
 
-   Replace fixed ``a``/``b`` monitor records with a collection keyed by stable
-   cluster ID. Render the observed primary first and a responsive follower
-   area to its right. Preserve per-follower pagination, CCR status, lag and
-   FSDR marker warnings. This phase does not change recovery behavior.
+   Introduce a versioned ``clusters[]`` schema with key, OCID, display name,
+   endpoint, credentials and remote aliases. Read legacy ``a``/``b`` input and
+   normalize it into the registry so existing installations and secrets remain
+   operational. Add state migration and rollback-safe schema versioning.
 
-2. **Configuration, inventory and evidence schema**
+2. **Read-only discovery, inventory and dashboard**
 
-   Replace pair-specific secret/configuration fields with ``clusters[]`` and
-   explicit remote aliases. Version the persisted state so a running
-   two-cluster installation can be migrated safely. Inventory must record the
-   primary-to-each-follower relation for every FSDR-marked index and report
-   partial follower failure without hiding healthy replicas.
+   Replace pair-only discovery with a graph keyed by cluster OCID. Persist a
+   per-index relation from one leader to every follower, including UUID,
+   replication status, checkpoints, lag, marker scope and observation time.
+   Render the observed primary first and each follower independently. This
+   phase changes no recovery action.
 
-3. **Multi-follower validation and command gates**
+3. **Cycle model and command admission**
 
-   Add target selection to planned switchover and failover. Validate a chosen
-   target separately from the set of followers that must remain protected.
-   Define a policy for unhealthy or unreachable non-target followers: reject,
-   explicitly exclude with audit evidence, or require an operator override.
+   Persist the chosen ``target_cluster_ocid``, source OCID, follower set,
+   excluded/recovery-member set and authorization evidence in the DR cycle.
+   Add target resolution and eligibility checks. Preserve omitted-target
+   behavior only where exactly one follower exists. Convert legacy failover
+   flags to recorded compatibility metadata while treating FSDR invocation as
+   authorization.
 
-4. **Promotion and reprotection**
+4. **Targeted promotion**
 
-   Generalize write fencing, promotion and CCR stop/start operations for the
-   selected target. Reprotect must reconstruct the intended fan-out from the
-   new primary, one follower at a time, with durable per-follower progress and
-   safe resume semantics.
+   Generalize validation, fencing, final synchronization, CCR stop and write
+   enablement from a pair to source/target/member collections. Every action
+   must be idempotent and resumable, and must assert that only the promoted
+   target is writable.
 
-5. **Lab, tests and documentation**
+5. **Fan-out reprotection**
 
-   Extend lab provisioning, demo data scripts, cleanup, resilience tests and
-   operational documentation to cover three or more clusters, partial
-   follower loss, target selection, rejoin and interrupted reprotection.
+   Rebuild every declared recovery member from the new primary. Store
+   per-follower/per-index steps, failures and retries. Keep cluster-level and
+   index-level concurrency bounded independently. A resume must never create
+   two live CCR directions for one protected index.
 
-Decisions required before phase 3
----------------------------------
+6. **Operational surfaces**
 
-* Which follower is eligible for promotion: operator-selected only, or may a
-  policy choose the follower with the best checkpoint/RPO?
-* Does a failed non-target follower block switchover, or can it be excluded
-  with an explicit audited acknowledgement?
-* After promotion, must every surviving follower be rebuilt before the state
-  may become ``PROTECTION_RESTORED``?
-* How are application routing and regional preference represented outside the
-  controller?
+   Update dashboard paths, history, Object Storage evidence, logs, API
+   responses, CLI help, IAM documentation, installer examples and generated
+   configuration. The dashboard must show which follower was selected and the
+   reprotect progress of every member.
+
+7. **Lab, tests and migration validation**
+
+   Add a three-cluster lab and tests for ``1:1`` compatibility, ``1:N``
+   discovery, explicit target enforcement, target rejection, source loss,
+   non-target loss, partial reprotect, resume and state migration. Run the
+   existing test suite unchanged for the legacy topology.
+
+Policy still to be selected
+---------------------------
+
+The following policy must be made explicit before enabling phase 4 in
+production:
+
+* Whether an unhealthy non-target follower blocks a planned switchover or is
+  retained as a failed recovery member for later reprotect.
+* Whether the controller may exclude a follower from the protected set, and
+  which FSDR workflow action authorizes that change.
+* Whether ``PROTECTION_RESTORED`` requires all declared followers, or allows
+  a clearly visible degraded-protection state.
+* The maximum permitted lag/RPO for the selected target, independently of
+  other followers.
+
+Recommended initial policy: the selected target must be healthy and within
+RPO; non-target followers do not prevent a planned promotion but remain
+visible as degraded recovery members; final protection is restored only after
+all declared followers are rebuilt or formally removed by an audited FSDR
+workflow.
 
 Acceptance criteria
 -------------------
 
-The implementation is complete only when discovery order cannot affect role
-selection or screen order; the primary is always leftmost; every follower has
-independent health and lag evidence; every destructive action names its target
-and affected followers; and an interrupted multi-follower reprotect can be
-audited and resumed without creating divergent CCR directions.
+The refactor is complete only when:
+
+* the current two-cluster commands work without payload changes;
+* a multi-follower operation cannot proceed without an explicit target OCID;
+* discovery order, display name and cluster key never select a target;
+* each follower has independent health, lag and write-state evidence;
+* an emergency request has durable FSDR authorization evidence without
+  requiring permanently true client flags;
+* no execution can leave more than one writable protected cluster; and
+* interrupted fan-out reprotection is auditable and safely resumable.
