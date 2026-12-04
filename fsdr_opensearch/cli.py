@@ -1,4 +1,4 @@
-"""FSDR CLI: one Secret OCID identifies the pair and its credentials."""
+"""FSDR CLI: one Secret OCID identifies the cluster topology and credentials."""
 
 import argparse
 import json

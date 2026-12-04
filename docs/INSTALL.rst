@@ -6,8 +6,8 @@ Pré-requisitos
 
 O host precisa estar em uma distribuição Linux baseada em ``dnf``, com acesso
 à Internet para instalar pacotes e baixar a imagem base, Instance Principal
-configurado, e conectividade com OCI Vault e os endpoints privados dos dois
-clusters OpenSearch.
+configurado, e conectividade com OCI Vault e os endpoints privados de todos os
+clusters OpenSearch declarados no Secret.
 
 Instalação inicial
 ------------------
@@ -59,6 +59,23 @@ Para atualizar para uma versão ou commit específico, substitua ``git checkout
 main`` por ``git checkout <TAG_OU_COMMIT>``. Faça backup de
 ``/opt/oci-fsdr-opensearch/runtime`` antes de uma atualização que altere a
 compatibilidade do estado do workflow.
+
+Migração para múltiplos followers
+---------------------------------
+
+O formato do Secret já é uma lista. Para mudar uma instalação de ``1:1`` para
+``1:N``, adicione as credenciais do novo cluster à lista, configure conexões
+CCR inbound/outbound entre todos os membros e atualize a imagem. A mudança do
+conjunto de OCIDs cria uma topologia diferente: faça-a somente quando não
+houver ciclo de DR ativo e use um novo diretório de estado (ou uma instalação
+limpa) para o novo conjunto. O estado ``schema 2`` de uma topologia ``1:1`` é
+lido automaticamente como ``schema 3`` quando os mesmos dois OCIDs forem
+mantidos.
+
+Depois de instalar, execute ``inventory`` e confira no dashboard que todos os
+followers aparecem. Para ``validate-switchover``, ``switchover`` e ``failover``
+em uma topologia com mais de um follower, o automatizador FSDR deve fornecer
+``target_cluster_ocid``.
 
 Desinstalação para testes limpos
 --------------------------------

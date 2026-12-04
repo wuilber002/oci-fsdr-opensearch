@@ -61,15 +61,15 @@ filtro sem necessidade operacional.
 
     Allow dynamic-group fsdr-opensearch-runner-dg to read opensearch-clusters in compartment id <CLUSTER_COMPARTMENT_OCID>
 
-Repita a linha para cada compartment que contenha um dos clusters. Se ambos
+Repita a linha para cada compartment que contenha algum dos clusters. Se todos
 estiverem no mesmo compartment, uma única linha basta::
 
-    Allow dynamic-group fsdr-opensearch-runner-dg to read opensearch-clusters in compartment id <FRANKFURT_CLUSTER_COMPARTMENT_OCID>
-    Allow dynamic-group fsdr-opensearch-runner-dg to read opensearch-clusters in compartment id <LONDON_CLUSTER_COMPARTMENT_OCID>
+    Allow dynamic-group fsdr-opensearch-runner-dg to read opensearch-clusters in compartment id <PRIMARY_CLUSTER_COMPARTMENT_OCID>
+    Allow dynamic-group fsdr-opensearch-runner-dg to read opensearch-clusters in compartment id <FOLLOWER_CLUSTER_COMPARTMENT_OCID>
 
 **Motivo:** permite obter FQDN, endereço privado, versão, estado do cluster e
-as conexões cross-cluster já configuradas. Esses dados identificam os dois
-lados do par e validam a direção do CCR.
+as conexões cross-cluster já configuradas. Esses dados identificam toda a
+topologia e validam as direções do CCR.
 
 **Componente e ação:** ``fsdr_opensearch.cloud.Cloud.cluster()`` chama
 ``GetOpensearchCluster`` durante ``discover`` e ``bootstrap``. A mesma
