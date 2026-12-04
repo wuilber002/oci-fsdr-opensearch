@@ -1,7 +1,23 @@
 Multi-follower implementation plan
 ==================================
 
-Status: planned on branch ``feature/multi-follower-topology``.
+Status: implementation in progress on branch ``feature/multi-follower-topology``.
+
+Implemented baseline
+--------------------
+
+The controller now discovers two or more clusters, assigns stable ``a``…``z``
+keys, preserves the legacy two-cluster command form, and requires a target
+cluster OCID when more than one follower is eligible. Planned switchover and
+emergency failover persist the selected target and rebuild the complete
+recovery-member fan-out during ``reprotect``. The failover action itself is
+recorded as FSDR authorization; legacy attestation fields remain parseable for
+compatibility only.
+
+The remaining implementation work is to exercise the topology against an OCI
+three-cluster lab, make non-target follower-loss policy explicit in command
+admission, and complete the operational migration/installer guidance before
+merge.
 
 Objective
 ---------
