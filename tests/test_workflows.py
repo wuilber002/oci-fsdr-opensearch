@@ -260,6 +260,20 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(self.cs[follower].status("fsdr-demo-0001")["status"], "SYNCING")
             self.assertEqual(self.cs[follower].data["fsdr-demo-0001"]["follow"][0], "c")
 
+    def test_multi_follower_failover_uses_selected_ocid_without_legacy_flags(self):
+        self.seed()
+        ids = self.add_third_follower()
+        inventory(self.cfg, self.cs, self.store)
+        state = transition(self.cfg, self.cs, self.store, "failover",
+                           target_cluster_ocid=ids["c"])
+        self.assertEqual(state["active"], "c")
+        self.assertEqual(state["transition"]["target_cluster_ocid"], ids["c"])
+        self.assertTrue(state["transition"]["fsdr_authorized"])
+        self.assertEqual(state["transition"]["source_fence"]["status"], "blocked_by_fsdr")
+        validate_post_switchover(self.cfg, self.cs, self.store)
+        restored = reprotect(self.cfg, self.cs, self.store)
+        self.assertEqual(set(restored["followers"]), {"a", "b"})
+
     def test_setup_and_round_trip(self):
         self.seed()
         original = self.cs["a"].uuid("fsdr-demo-0001")
