@@ -21,6 +21,7 @@ from opensearch_lab.setup import setup
 
 A = "ocid1.opensearchcluster.oc1.eu-frankfurt-1.aaaaafr"
 B = "ocid1.opensearchcluster.oc1.uk-london-1.aaaaln"
+C = "ocid1.opensearchcluster.oc1.us-ashburn-1.aaaash"
 S = "ocid1.vaultsecret.oc1.eu-frankfurt-1.aaaasecret"
 
 
@@ -62,6 +63,23 @@ class SecretAndSDKTests(unittest.TestCase):
         second = decode_credentials(encoded(list(reversed(entries()))))
         self.assertEqual(first, second)
         self.assertEqual(pair_identity(first), pair_identity(second))
+
+    def test_three_cluster_secret_builds_full_remote_alias_topology(self):
+        document = entries() + [{"cluster_id": C, "credencial": {"user": "admin", "pass": "test-pass-C"}}]
+        credentials = decode_credentials(encoded(document))
+        self.assertEqual(set(credentials), {A, B, C})
+        discovered = {
+            "a": {"id": A, "url": "https://a.example:9200", "display_name": "A", "version": "3.6.0",
+                  "private_ip": "10.0.0.1", "remote_ocids": {"to-b": B, "to-c": C}},
+            "b": {"id": B, "url": "https://b.example:9200", "display_name": "B", "version": "3.6.0",
+                  "private_ip": "10.0.0.2", "remote_ocids": {"to-a": A, "to-c": C}},
+            "c": {"id": C, "url": "https://c.example:9200", "display_name": "C", "version": "3.6.0",
+                  "private_ip": "10.0.0.3", "remote_ocids": {"to-a": A, "to-b": B}},
+        }
+        cfg = runtime_config({"clusters": discovered}, "/tmp/state", "/tmp/log")
+        self.assertEqual(cfg["state_schema"], 3)
+        self.assertEqual(cfg["clusters"]["a"]["remote_aliases"], {"b": "to-b", "c": "to-c"})
+        self.assertEqual(cfg["clusters"]["c"]["remote_aliases"], {"a": "to-a", "b": "to-b"})
 
     def test_secret_rejects_missing_duplicate_invalid_and_incomplete_entries(self):
         bad = [[], entries()[:1], entries() + entries()[:1], [entries()[0]] * 2,
