@@ -253,6 +253,10 @@ class CLITests(unittest.TestCase):
         self.assertEqual(parsed.target_cluster_ocid,
                          "ocid1.opensearchcluster.oc1.eu-frankfurt-1.target")
         self.assertIsNone(cli.parser().parse_args(["validate-switchover", S]).target_cluster_ocid)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                cli.parser().parse_args(["validate-switchover", S, "--resume"])
+        self.assertEqual(raised.exception.code, 2)
 
 
 if __name__ == "__main__":
