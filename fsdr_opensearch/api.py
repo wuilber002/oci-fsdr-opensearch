@@ -28,7 +28,7 @@ from .client import clients
 from .cloud import Cloud, read_cache, runtime_config
 from .core import Error, LOG, write_json
 from .evidence import download_controller_log, stage_and_publish
-from .workflow import (WORKFLOW_COMMANDS, bind_cycle, invalidate_expired_planned_cycle,
+from .workflow import (WORKFLOW_COMMANDS, bind_cycle, invalidate_expired_planned_cycle, read_cycle,
                        record_cycle_outcome, record_event, step_for, workflow_snapshot)
 from .web import DASHBOARD_HTML
 
@@ -569,6 +569,22 @@ def workflow_gate(request, manager):
         return
     configured = _read_json(CONFIG, {})
     state_dir = Path(request.state_dir or configured.get("state_dir", "/var/lib/oci-opensearch-fsdr"))
+    cycle = read_cycle(state_dir)
+    selected_target = (cycle or {}).get("target_cluster_ocid")
+    requested_target = request.target_cluster_ocid
+    if (cycle or {}).get("status") == "active" and selected_target and requested_target \
+            and selected_target != requested_target:
+        raise HTTPException(status_code=409, detail={
+            "code": "promotion_target_conflict",
+            "command": request.command,
+            "phase": (_read_json(state_dir / "state.json", {}) or {}).get("phase"),
+            "requirements": [{
+                "key": "promotion-target",
+                "met": False,
+                "detail": "The active DR cycle is bound to a different target cluster OCID.",
+                "explanation": "A promotion target is a durable DR decision and cannot be changed mid-cycle.",
+            }],
+        })
     state = _read_json(state_dir / "state.json", {})
     invalidate_expired_planned_cycle(state_dir, state)
     snapshot = workflow_snapshot(state_dir, state, manager.recent(),
@@ -950,7 +966,7 @@ def _observer_clients(configured, state_dir, secret_id):
             for name, cluster in discovery["clusters"].items()
         }
     except (KeyError, TypeError):
-        raise Error("Secret credentials do not match the discovered cluster pair") from None
+        raise Error("Secret credentials do not match the discovered cluster topology") from None
     cfg = runtime_config(discovery, state_dir, configured.get("log_dir", "/var/log/oci-opensearch-fsdr"),
                          configured.get("ca_file"), configured.get("leader_role"),
                          configured.get("follower_role"))

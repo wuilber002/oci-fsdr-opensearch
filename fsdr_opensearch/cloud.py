@@ -208,7 +208,7 @@ def discover(cloud, secret_id, credentials, directory, cached_allowed=()):
     previous = read_cache(directory, secret_id)
     ids = sorted(credentials)
     if previous and sorted(c["id"] for c in previous["clusters"].values()) != ids:
-        raise Error("Cluster pair in Secret changed; use a new state directory")
+        raise Error("Cluster topology in Secret changed; use a new state directory")
     previous_by_id = {value["id"]: value for value in previous["clusters"].values()} if previous else {}
     selected = {}
     for name, cluster_id in zip(cluster_keys(len(ids)), ids):
@@ -240,7 +240,7 @@ def runtime_config(discovery, directory, log_dir, ca_file=None, leader_role=None
                               leader_role=leader_role, follower_role=follower_role)
     versions = {value["version"] for value in clusters.values()}
     if len(versions) != 1:
-        raise Error("CCR reversal requires the same version on both clusters")
+        raise Error("CCR reversal requires the same version on every configured cluster")
     if len({value["url"] for value in clusters.values()}) != len(clusters):
         raise Error("OCI endpoints for configured clusters must differ")
     return {"scope": "topology", "clusters": clusters, "state_schema": 3,

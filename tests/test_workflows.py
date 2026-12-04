@@ -274,6 +274,63 @@ class WorkflowTests(unittest.TestCase):
         restored = reprotect(self.cfg, self.cs, self.store)
         self.assertEqual(set(restored["followers"]), {"a", "b"})
 
+    def test_multi_follower_validation_freezes_the_promotion_target(self):
+        self.seed()
+        ids = self.add_third_follower()
+        validate_switchover(self.cfg, self.cs, self.store, target_cluster_ocid=ids["c"])
+        with self.assertRaisesRegex(Error, "target validated for this DR cycle"):
+            transition(self.cfg, self.cs, self.store, "switchover",
+                       target_cluster_ocid=ids["b"])
+
+    def test_multi_follower_reprotect_resumes_each_member_independently(self):
+        self.seed()
+        ids = self.add_third_follower()
+        validate_switchover(self.cfg, self.cs, self.store, target_cluster_ocid=ids["c"])
+        transition(self.cfg, self.cs, self.store, "switchover", target_cluster_ocid=ids["c"])
+        validate_post_switchover(self.cfg, self.cs, self.store)
+        self.cs["b"].after_start_failure = True
+        with self.assertRaisesRegex(Error, "response lost after start"):
+            reprotect(self.cfg, self.cs, self.store)
+        progress = self.store.read()["transition"]["reprotect"]
+        self.assertIn("a/fsdr-demo-0001", progress)
+        self.assertIn("b/fsdr-demo-0001", progress)
+        restored = reprotect(self.cfg, self.cs, self.store)
+        self.assertEqual(restored["phase"], "PROTECTION_RESTORED")
+        for follower in ("a", "b"):
+            self.assertEqual(self.cs[follower].status("fsdr-demo-0001")["status"], "SYNCING")
+            self.assertEqual(self.cs[follower].data["fsdr-demo-0001"]["follow"][0], "c")
+
+    def test_multi_follower_rejects_promotion_when_non_target_is_unhealthy(self):
+        self.seed()
+        ids = self.add_third_follower()
+        original = self.cs["b"].request
+
+        def unhealthy(method, path, body=None, allow=()):
+            if (method, path) == ("GET", "/_cluster/health"):
+                return {"status": "yellow"}
+            return original(method, path, body, allow)
+
+        self.cs["b"].request = unhealthy
+        with self.assertRaisesRegex(Error, "Cluster b must be green"):
+            validate_switchover(self.cfg, self.cs, self.store,
+                                target_cluster_ocid=ids["c"])
+
+    def test_multi_follower_failover_rejects_unhealthy_non_target(self):
+        self.seed()
+        ids = self.add_third_follower()
+        inventory(self.cfg, self.cs, self.store)
+        original = self.cs["b"].request
+
+        def unhealthy(method, path, body=None, allow=()):
+            if (method, path) == ("GET", "/_cluster/health"):
+                return {"status": "yellow"}
+            return original(method, path, body, allow)
+
+        self.cs["b"].request = unhealthy
+        with self.assertRaisesRegex(Error, "Cluster b must be green"):
+            transition(self.cfg, self.cs, self.store, "failover",
+                       target_cluster_ocid=ids["c"])
+
     def test_setup_and_round_trip(self):
         self.seed()
         original = self.cs["a"].uuid("fsdr-demo-0001")
@@ -703,6 +760,16 @@ class CoreTests(unittest.TestCase):
             store.write(store.new())
             with self.assertRaises(Error):
                 Store({"state_dir": directory, "identity": "different"}).read()
+
+    def test_schema_two_state_is_readable_by_schema_three_controller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old = Store({"state_dir": directory, "identity": "pair", "initial_primary": "a",
+                         "state_schema": 2})
+            old.write(old.new())
+            migrated = Store({"state_dir": directory, "identity": "pair", "initial_primary": "a",
+                              "state_schema": 3}).read()
+            self.assertEqual(migrated["schema"], 3)
+            self.assertEqual(migrated["active"], "a")
 
     def test_http_transport_never_retries_mutation(self):
         cfg = demo_config()

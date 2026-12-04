@@ -146,14 +146,14 @@ class SecretAndSDKTests(unittest.TestCase):
             self.assertNotIn("test-pass", text)
             self.assertNotIn("credencial", text)
 
-    def test_changed_pair_in_secret_rejects_existing_cache(self):
+    def test_changed_topology_in_secret_rejects_existing_cache(self):
         with tempfile.TemporaryDirectory() as directory:
             cloud = FakeCloud()
             creds = cloud.credentials(S)
             save_cache(directory, discover(cloud, S, creds, directory))
             changed = dict(creds)
             changed["ocid1.opensearchcluster.oc1.uk-london-1.other"] = changed.pop(B)
-            with self.assertRaisesRegex(Error, "Cluster pair"):
+            with self.assertRaisesRegex(Error, "Cluster topology"):
                 discover(cloud, S, changed, directory)
 
     def test_multiple_aliases_to_peer_are_resolved_deterministically(self):

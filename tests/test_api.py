@@ -650,6 +650,34 @@ class ApiTests(unittest.TestCase):
         finally:
             api.JOB_DIRECTORY, api.CONFIG = original_jobs, original_config
 
+    def test_workflow_gate_rejects_target_change_within_active_cycle(self):
+        class Manager:
+            def recent(self):
+                return []
+
+        original = api.CONFIG
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                state_dir = Path(directory) / "state"
+                state_dir.mkdir()
+                (state_dir / "state.json").write_text(json.dumps({"phase": "READY"}), encoding="utf-8")
+                api.bind_cycle(state_dir, {"phase": "READY"}, {
+                    "id": "a" * 32, "submitted_at": "2026-01-01T00:00:00Z",
+                    "request": {"command": "validate-switchover",
+                                "target_cluster_ocid": "ocid1.opensearchcluster.oc1.target-a"},
+                })
+                config = Path(directory) / "config.json"
+                config.write_text(json.dumps({"state_dir": str(state_dir)}), encoding="utf-8")
+                api.CONFIG = config
+                with self.assertRaises(api.HTTPException) as rejected:
+                    api.workflow_gate(api.OperationRequest(
+                        command="switchover", target_cluster_ocid="ocid1.opensearchcluster.oc1.target-b"),
+                        Manager())
+                self.assertEqual(rejected.exception.status_code, 409)
+                self.assertEqual(rejected.exception.detail["code"], "promotion_target_conflict")
+        finally:
+            api.CONFIG = original
+
     def test_api_automatically_resumes_pending_failover_for_plain_command(self):
         class Manager:
             def __init__(self):

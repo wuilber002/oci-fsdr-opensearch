@@ -80,8 +80,8 @@ def parser():
         cmd.add_argument("--max-inventory-age-hours", type=positive_seconds)
         cmd.add_argument("--retention-days", type=int)
         cmd.add_argument("--human", action="store_true", help="show human-readable summary instead of full JSON")
-        cmd.add_argument("--leader-role", help="override for a custom CCR role mapped on both clusters")
-        cmd.add_argument("--follower-role", help="override for a custom CCR role mapped on both clusters")
+        cmd.add_argument("--leader-role", help="override for a custom CCR role mapped on every configured cluster")
+        cmd.add_argument("--follower-role", help="override for a custom CCR role mapped on every configured cluster")
         if name in ("switchover", "failover"):
             cmd.add_argument("--resume", action="store_true")
             cmd.add_argument("--target-cluster-ocid",
@@ -298,11 +298,11 @@ def main(argv=None):
                         finish(args, directory, None, None, started, "skipped", "dr_in_progress")
                         return 0
                 if not getattr(args, "scheduled", False):
-                    feedback("Reading the Secret and OCI metadata for both clusters.")
+                    feedback("Reading the Secret and OCI metadata for the configured cluster topology.")
                 cfg, credentials, discovered = bootstrap(args, directory, log_dir)
                 store = Store(cfg)
                 if args.command == "discover":
-                    feedback("Discovery completed for both clusters.")
+                    feedback("Discovery completed for the configured cluster topology.")
                     result = discovered
                 else:
                     cs = clients(cfg, credentials)

@@ -14,10 +14,9 @@ recovery-member fan-out during ``reprotect``. The failover action itself is
 recorded as FSDR authorization; legacy attestation fields remain parseable for
 compatibility only.
 
-The remaining implementation work is to exercise the topology against an OCI
-three-cluster lab, make non-target follower-loss policy explicit in command
-admission, and complete the operational migration/installer guidance before
-merge.
+The remaining validation work is to exercise the topology against an OCI
+three-cluster lab and complete the operational migration/installer guidance
+before merge.
 
 Objective
 ---------
@@ -197,26 +196,22 @@ Implementation phases
    non-target loss, partial reprotect, resume and state migration. Run the
    existing test suite unchanged for the legacy topology.
 
-Policy still to be selected
----------------------------
+Initial production policy
+-------------------------
 
-The following policy must be made explicit before enabling phase 4 in
-production:
+The initial multi-follower policy is intentionally conservative:
 
-* Whether an unhealthy non-target follower blocks a planned switchover or is
-  retained as a failed recovery member for later reprotect.
-* Whether the controller may exclude a follower from the protected set, and
-  which FSDR workflow action authorizes that change.
-* Whether ``PROTECTION_RESTORED`` requires all declared followers, or allows
-  a clearly visible degraded-protection state.
-* The maximum permitted lag/RPO for the selected target, independently of
-  other followers.
-
-Recommended initial policy: the selected target must be healthy and within
-RPO; non-target followers do not prevent a planned promotion but remain
-visible as degraded recovery members; final protection is restored only after
-all declared followers are rebuilt or formally removed by an audited FSDR
-workflow.
+* Every declared follower must be reachable, healthy and represented in a
+  complete inventory before either a planned switchover or failover starts.
+  A failed non-target follower rejects the action; it is not silently
+  excluded.
+* The selected target must meet the configured RPO independently of the other
+  followers.
+* ``PROTECTION_RESTORED`` requires every declared recovery member to be
+  rebuilt and synchronized. There is no implicit degraded-protection success
+  state.
+* A future explicit FSDR action may add audited follower exclusion. It must
+  change the declared protected set before a new recovery cycle starts.
 
 Acceptance criteria
 -------------------

@@ -311,6 +311,10 @@ def inventory(cfg, cs, store, persist=True):
     state["active"] = source
     state["followers"] = list(targets)
     state["indices"] = entries
+    # A new inventory is new evidence.  A previous planned-switchover
+    # validation cannot be reused after its scope, UUIDs or checkpoints were
+    # observed again.
+    state.pop("switchover_validation", None)
     state["inventory_at"] = time.time()
     state["rpo"] = rpo(cfg, state)
     state["annotation"] = validate_annotation_scope(cfg, cs, state, source, targets)
@@ -334,6 +338,12 @@ def validate_switchover(cfg, cs, store, target_cluster_ocid=None):
     if not result["ready"]:
         failed = [name for name, passed in result["gates"].items() if not passed]
         raise Error("Switchover pre-validation failed: {}".format(", ".join(failed)))
+    state["switchover_validation"] = {
+        "target_cluster_ocid": cfg["clusters"][target].get("id"),
+        "inventory_at": state.get("inventory_at"),
+        "validated_at": time.time(),
+    }
+    store.write(state)
     LOG.debug("switchover_prevalidation_passed active=%s target=%s indices=%d", source, target,
               len(entries_for_target(state, source, target)))
     return {"validation": "switchover", "ready": True, "active": state["active"],
@@ -506,8 +516,13 @@ def transition(cfg, cs, store, mode, resume=False,
         if state and state["phase"] not in IDLE:
             raise Error("A transition is pending: use --resume or complete reprotect")
         if mode == "switchover":
+            previous_validation = state.get("switchover_validation") if state else None
             state = inventory(cfg, cs, store)
             target = resolve_target(cfg, state, target_cluster_ocid)
+            validated_target = ((previous_validation or {}).get("target_cluster_ocid")
+                                if isinstance(previous_validation, dict) else None)
+            if validated_target and validated_target != cfg["clusters"][target].get("id"):
+                raise Error("target_cluster_ocid does not match the target validated for this DR cycle")
             source = state["active"]
             precheck(cfg, cs, names=(source, target), require_reverse=True,
                      peers={source: (target,), target: (source,)})
@@ -529,7 +544,11 @@ def transition(cfg, cs, store, mode, resume=False,
             if age["status"] != "fresh" and not (allow_stale_inventory or annotation_fallback):
                 raise Error("Inventory is missing, stale, or future-dated; check status and use "
                             "--allow-stale-inventory or --use-follower-annotations to explicitly accept this risk")
-            precheck(cfg, cs, names=(target,), require_reverse=False)
+            # Every declared standby remains part of the protected topology.
+            # Do not promote one follower while silently losing visibility of
+            # another; an explicit exclusion workflow is required for that.
+            precheck(cfg, cs, names=follower_keys(state, state["active"]),
+                     require_reverse=False)
             rpo_result = rpo(cfg, state, {target: cs[target]}, targets=(target,))
             if cfg.get("enforce_rpo") and rpo_result["status"] != "within_limit":
                 raise Error("RPO does not meet max_checkpoint_lag; use inventory/readiness and fix replication before failover")

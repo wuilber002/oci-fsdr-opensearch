@@ -59,7 +59,7 @@ Documentation
 * `FSDR workflow and operational commands <docs/FSDR.rst>`_
 * `Recovery-path diagrams <docs/WORKFLOWS.md>`_
 * `Future DR drill implementation plan <docs/DRILL_PLAN.rst>`_
-* `Future multi-follower implementation plan <docs/MULTI_FOLLOWER_PLAN.rst>`_
+* `Multi-follower topology design and delivery plan <docs/MULTI_FOLLOWER_PLAN.rst>`_
 * `Instance Principal IAM requirements <docs/IAM.rst>`_
 * ``secret.example.json``: expected Vault Secret payload.
 * ``docs/REMOTE_EVIDENCE.rst``: durable Object Storage evidence for ephemeral FSDR runners.

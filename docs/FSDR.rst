@@ -60,8 +60,8 @@ recovery decision and is not advanced automatically.
 Pre-validation
 --------------
 
-``validate-switchover`` validates the green health of both clusters, CCR
-aliases and roles, index replication markers, inventory freshness,
+``validate-switchover`` validates the green health of every declared cluster,
+CCR aliases and roles, index replication markers, inventory freshness,
 checkpoint/RPO gates and prerequisites for a planned switch. It is safe to call
 repeatedly after a fresh inventory::
 
@@ -99,9 +99,10 @@ before reverse protection starts::
 Reverse protection
 ------------------
 
-``reprotect`` preserves the promoted primary and rebuilds the previous primary
-as its follower. The former-primary copies are deleted and recreated as part
-of the reprotect command. ``reprotect_parallelism`` controls
+``reprotect`` preserves the promoted primary and rebuilds every recovery
+member, including the former primary and any non-promoted followers, as its
+follower. Their old copies are deleted and recreated as part of the reprotect
+command. ``reprotect_parallelism`` controls
 the number of CCR bootstraps started together; use ``1`` for the least pressure
 on network, I/O and shards::
 
@@ -135,6 +136,22 @@ automatically; FSDR automation therefore never needs to construct a separate
 With multiple followers, failover also requires the target OCI cluster OCID::
 
     api '{"command":"failover","target_cluster_ocid":"ocid1.opensearchcluster..."}'
+
+Multi-follower topology
+-----------------------
+
+The Vault Secret may declare two or more OpenSearch clusters. The controller
+assigns stable internal keys (``a``, ``b``, ``c`` and so on) from the discovered
+topology; these keys are evidence labels only and never select a promotion
+target. Keep the declared member set unchanged while a DR cycle is active.
+
+For a topology with more than one follower, ``validate-switchover``,
+``switchover`` and ``failover`` require ``target_cluster_ocid``. Validation
+binds that target to the active cycle, and later requests cannot silently
+retarget it. The initial safety policy requires every declared follower to be
+reachable, green and represented by the protected inventory. A non-target
+follower that is unavailable blocks the operation until an explicit, audited
+exclusion workflow exists.
 
 Inventory and marker requirements
 ---------------------------------
