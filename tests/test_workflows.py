@@ -331,6 +331,28 @@ class WorkflowTests(unittest.TestCase):
             transition(self.cfg, self.cs, self.store, "failover",
                        target_cluster_ocid=ids["c"])
 
+    def test_multi_follower_failover_rejects_unreachable_non_target(self):
+        self.seed()
+        ids = self.add_third_follower()
+        inventory(self.cfg, self.cs, self.store)
+        self.cs["b"].request = lambda *args, **kwargs: (_ for _ in ()).throw(
+            Error("Read transport failure on cluster b: GET /; no change was sent. offline"))
+        with self.assertRaisesRegex(Error, "Read transport failure on cluster b"):
+            transition(self.cfg, self.cs, self.store, "failover",
+                       target_cluster_ocid=ids["c"])
+
+    def test_multi_follower_failover_continues_when_former_primary_is_unreachable(self):
+        self.seed()
+        ids = self.add_third_follower()
+        inventory(self.cfg, self.cs, self.store)
+        self.cs["a"].request = lambda *args, **kwargs: (_ for _ in ()).throw(
+            Error("Read transport failure on cluster a: GET /_cluster/health; no change was sent. offline"))
+        state = transition(self.cfg, self.cs, self.store, "failover",
+                           target_cluster_ocid=ids["c"])
+        self.assertEqual(state["active"], "c")
+        self.assertEqual(state["transition"]["source_fence"]["status"],
+                         "externally_attested_unreachable")
+
     def test_setup_and_round_trip(self):
         self.seed()
         original = self.cs["a"].uuid("fsdr-demo-0001")
