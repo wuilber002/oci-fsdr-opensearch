@@ -82,7 +82,7 @@ def parser():
         cmd.add_argument("--human", action="store_true", help="show human-readable summary instead of full JSON")
         cmd.add_argument("--leader-role", help="override for a custom CCR role mapped on every configured cluster")
         cmd.add_argument("--follower-role", help="override for a custom CCR role mapped on every configured cluster")
-        if name in ("switchover", "failover"):
+        if name in ("validate-switchover", "switchover", "failover"):
             cmd.add_argument("--resume", action="store_true")
             cmd.add_argument("--target-cluster-ocid",
                              help="OCI OCID of the follower selected for promotion; required when multiple followers exist")

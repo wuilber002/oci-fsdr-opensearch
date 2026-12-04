@@ -245,6 +245,15 @@ class CLITests(unittest.TestCase):
                     cli.parser().parse_args(["switchover", S, flag, "value"])
                 self.assertEqual(raised.exception.code, 2)
 
+    def test_validate_switchover_accepts_optional_target_argument(self):
+        parsed = cli.parser().parse_args([
+            "validate-switchover", S,
+            "--target-cluster-ocid", "ocid1.opensearchcluster.oc1.eu-frankfurt-1.target",
+        ])
+        self.assertEqual(parsed.target_cluster_ocid,
+                         "ocid1.opensearchcluster.oc1.eu-frankfurt-1.target")
+        self.assertIsNone(cli.parser().parse_args(["validate-switchover", S]).target_cluster_ocid)
+
 
 if __name__ == "__main__":
     unittest.main()
