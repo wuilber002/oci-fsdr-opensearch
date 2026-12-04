@@ -51,26 +51,33 @@ def index_name(value):
 def load_config(path):
     path = Path(path).resolve()
     cfg = json.loads(path.read_text())
-    if set(cfg["clusters"]) != {"a", "b"}:
-        raise Error("Configure exactly clusters a and b")
+    if not isinstance(cfg.get("clusters"), dict) or len(cfg["clusters"]) < 2:
+        raise Error("Configure at least two clusters")
+    if len(set(cfg["clusters"])) != len(cfg["clusters"]) or any(
+            not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", name)
+            for name in cfg["clusters"]):
+        raise Error("Cluster keys must be unique lowercase identifiers")
     index_name(cfg["prefix"])
-    if cfg["initial_primary"] not in ("a", "b"):
-        raise Error("initial_primary deve ser a ou b")
+    if cfg["initial_primary"] not in cfg["clusters"]:
+        raise Error("initial_primary must identify a configured cluster")
     for name, cluster in cfg["clusters"].items():
         url = urlsplit(cluster["url"])
         if (url.scheme != "https" or not url.hostname or url.username or url.password
                 or url.path not in ("", "/") or url.query or url.fragment):
             raise Error(f"Cluster {name}: provide an HTTPS endpoint without credentials or path")
         cluster["url"] = cluster["url"].rstrip("/")
-        other = "b" if name == "a" else "a"
-        if not cluster["remote_aliases"].get(other):
-            raise Error(f"Missing remote alias on {name}")
+        aliases = cluster.get("remote_aliases")
+        if not isinstance(aliases, dict):
+            raise Error(f"Cluster {name}: remote_aliases must be an object")
+        unknown = set(aliases) - (set(cfg["clusters"]) - {name})
+        if unknown:
+            raise Error(f"Cluster {name}: remote aliases reference unknown/self cluster(s): {sorted(unknown)}")
         for field in ("username_env", "password_env", "leader_role", "follower_role"):
             if not cluster.get(field):
                 raise Error(f"Required field on {name}: {field}")
         if cluster.get("ca_file"):
             cluster["ca_file"] = str((path.parent / cluster["ca_file"]).resolve())
-    if cfg["clusters"]["a"]["url"] == cfg["clusters"]["b"]["url"]:
+    if len({cluster["url"] for cluster in cfg["clusters"].values()}) != len(cfg["clusters"]):
         raise Error("Endpoints must differ")
     for field in ("state_dir", "log_dir"):
         cfg[field] = str((path.parent / cfg[field]).resolve())
@@ -211,7 +218,16 @@ class Store:
                 raise Error("State is missing: run setup or inventory first")
             return None
         data = json.loads(self.path.read_text())
-        if data.get("schema") != self.cfg.get("state_schema", 1) or data.get("identity") != self.cfg["identity"]:
+        if data.get("identity") != self.cfg["identity"]:
+            raise Error("State is incompatible with configuration identity or format version")
+        expected_schema = self.cfg.get("state_schema", 1)
+        actual_schema = data.get("schema")
+        if actual_schema == 2 and expected_schema == 3:
+            # Schema 3 adds graph fields. Existing pair records retain enough
+            # information to derive their sole follower lazily, and are
+            # written in schema 3 by the next successful controller action.
+            data["schema"] = 3
+        elif actual_schema != expected_schema:
             raise Error("State is incompatible with configuration identity or format version")
         return data
 
@@ -227,7 +243,24 @@ class Store:
 
 
 def other(name):
+    """Legacy helper for the two-cluster workflow.
+
+    Multi-follower code must select a target explicitly and must not use this
+    function: there is no unambiguous "other" cluster in a fan-out topology.
+    """
     return "b" if name == "a" else "a"
+
+
+def cluster_keys(count):
+    """Stable generated keys used for Secret-backed runtime discovery.
+
+    ``a``/``b`` remain unchanged for existing two-cluster Secrets; subsequent
+    clusters receive ``c`` through ``z``. OCI OCIDs remain the authoritative
+    external identity, so these keys never encode a runtime role.
+    """
+    if not isinstance(count, int) or count < 2 or count > 26:
+        raise Error("Configure between two and twenty-six clusters")
+    return tuple(chr(ord("a") + offset) for offset in range(count))
 
 
 def archive(directory, kind, data):

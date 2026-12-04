@@ -17,7 +17,9 @@ def raw_state(directory):
     if not path.exists():
         return None
     state = json.loads(path.read_text())
-    if not isinstance(state, dict) or state.get("schema") != 2 or not isinstance(state.get("phase"), str):
+    # Schema 2 is retained for installed pair-only deployments; schema 3 adds
+    # the multi-follower topology fields. Both are safe offline evidence.
+    if not isinstance(state, dict) or state.get("schema") not in (2, 3) or not isinstance(state.get("phase"), str):
         raise Error("Invalid FSDR state; do not use the lab directory")
     return state
 

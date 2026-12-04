@@ -39,7 +39,7 @@ FIELD_HELP = {
     "service_timeout_seconds": "Reserved timeout value for scheduled execution.",
     "max_checkpoint_lag": "Maximum CCR checkpoint lag when RPO is enforced.",
     "enforce_rpo": "Blocks failover if RPO cannot be met.",
-    "snapshot_repositories": "Map of snapshot repositories for clusters a and b.",
+    "snapshot_repositories": "Map of snapshot repositories keyed by configured cluster key (a, b, c, ...).",
     "max_snapshot_age_hours": "Maximum snapshot age in hours accepted by readiness.",
     "snapshot_required": "Requires a recent successful snapshot during readiness.",
     "evidence_bucket": "Private OCI Object Storage bucket used for durable, credential-free FSDR evidence.",
@@ -100,9 +100,10 @@ def load_settings(path):
         raise Error("evidence_prefix deve ser um prefixo de Object Storage relativo e não vazio")
     repositories = cfg["snapshot_repositories"]
     if repositories is not None:
-        if not isinstance(repositories, dict) or set(repositories) != {"a", "b"} or any(
-                not isinstance(value, str) or not value for value in repositories.values()):
-            raise Error("snapshot_repositories deve conter os nomes não vazios dos repositórios a e b")
+        if (not isinstance(repositories, dict) or not repositories or any(
+                not isinstance(name, str) or not name or not isinstance(value, str) or not value
+                for name, value in repositories.items())):
+            raise Error("snapshot_repositories must map configured cluster keys to non-empty repository names")
     return cfg
 
 

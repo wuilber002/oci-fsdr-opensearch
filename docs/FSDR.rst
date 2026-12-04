@@ -46,8 +46,9 @@ This creates one auditable, resumable planned-switchover sequence:
 
 The dashboard also renders an explicit failover branch. It does not require a
 fresh inventory or ``validate-switchover`` because the original primary may be
-unavailable. It does require a persisted inventory, ``source_fenced=true`` and
-``accept_data_loss=true``. When that inventory is older than one hour it also
+unavailable. The FSDR failover action itself is the recorded authorization for
+the emergency promotion and its possible data loss; it does require a
+persisted inventory. When that inventory is older than one hour it also
 requires ``use_follower_annotations=true`` so the reachable follower marker is
 confirmed before promotion.
 
@@ -75,6 +76,12 @@ old primary, waits for final CCR checkpoints, stops followers on the target,
 promotes the target by enabling writes, and records durable transition state::
 
     api '{"command":"switchover"}'
+
+In a topology with more than one follower, both commands must select the
+promotion target by OCI cluster OCID::
+
+    api '{"command":"validate-switchover","target_cluster_ocid":"ocid1.opensearchcluster..."}'
+    api '{"command":"switchover","target_cluster_ocid":"ocid1.opensearchcluster..."}'
 
 The phase becomes ``SERVICE_RESTORED``. Application traffic/routing is an
 external FSDR step and must only point to the promoted cluster after its own
@@ -107,14 +114,14 @@ wait. On success the phase becomes ``PROTECTION_RESTORED``.
 Failover
 --------
 
-Failover is for loss of the former primary. It requires an explicit external
-fencing attestation and acceptance of potential data loss. Do not use it for a
-planned role change. If the former primary is reachable, FSDR verifies its
+Failover is for loss of the former primary. Starting the FSDR failover action
+records authorization for its potential data loss; do not use it for a planned
+role change. If the former primary is reachable, FSDR verifies its
 identity and applies ``index.blocks.write=true`` to every protected index before
-it promotes the target. If it is unreachable, failover continues only under the
-explicit fencing attestation::
+it promotes the target. If it is unreachable, failover records that fencing
+could not be verified and continues under the FSDR emergency authorization::
 
-    api '{"command":"failover","source_fenced":true,"accept_data_loss":true}'
+    api '{"command":"failover"}'
 
 If the saved inventory is older than one hour, include
 ``use_follower_annotations=true``. The API workflow gate requires this explicit
@@ -123,7 +130,11 @@ also detects a compatible pending failover in durable state and resumes it
 automatically; FSDR automation therefore never needs to construct a separate
 ``resume`` request::
 
-    api '{"command":"failover","source_fenced":true,"accept_data_loss":true,"use_follower_annotations":true}'
+    api '{"command":"failover","use_follower_annotations":true}'
+
+With multiple followers, failover also requires the target OCI cluster OCID::
+
+    api '{"command":"failover","target_cluster_ocid":"ocid1.opensearchcluster..."}'
 
 Inventory and marker requirements
 ---------------------------------

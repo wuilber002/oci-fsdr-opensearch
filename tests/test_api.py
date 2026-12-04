@@ -708,18 +708,19 @@ class ApiTests(unittest.TestCase):
 
         api.workflow_gate(api.OperationRequest(command="switchover", resume=True), Manager())
 
-    def test_failover_requires_explicit_risk_attestations_but_not_fresh_inventory(self):
+    def test_failover_action_authorizes_risk_but_stale_inventory_needs_scope_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             state_dir = Path(directory)
-            state = {"phase": "READY", "inventory_at": time.time() - 7200,
+            state = {"phase": "READY", "active": "a", "inventory_at": time.time() - 7200,
                      "indices": [{"a": "orders", "b": "orders"}]}
             blocked = workflow_snapshot(state_dir, state, candidate={})
             self.assertFalse(step_for(blocked, "failover")["eligible"])
             accepted = workflow_snapshot(state_dir, state, candidate={
-                "source_fenced": True, "accept_data_loss": True,
                 "use_follower_annotations": True,
             })
             self.assertTrue(step_for(accepted, "failover")["eligible"])
+            requirements = {item["key"]: item for item in step_for(accepted, "failover")["requirements"]}
+            self.assertTrue(requirements["fsdr-emergency-authorization"]["met"])
             self.assertIn("failover", [step["command"] for step in accepted["steps"]])
             self.assertEqual([path["id"] for path in accepted["paths"]],
                              ["switchover", "failover", "shared"])
@@ -729,6 +730,21 @@ class ApiTests(unittest.TestCase):
             }])
             self.assertEqual(queued["selected_path"], "failover")
             self.assertTrue(next(path for path in queued["paths"] if path["id"] == "switchover")["unavailable"])
+
+    def test_multi_follower_workflow_requires_target_ocid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = {"phase": "READY", "active": "a", "followers": ["b", "c"],
+                     "inventory_at": time.time(),
+                     "indices": [{"a": "orders", "b": "orders", "uuids": {}},
+                                 {"a": "orders", "c": "orders", "uuids": {}}]}
+            missing = workflow_snapshot(Path(directory), state, candidate={})
+            target_gate = {item["key"]: item for item in step_for(missing, "validate-switchover")["requirements"]}
+            self.assertFalse(target_gate["promotion-target"]["met"])
+            selected = workflow_snapshot(Path(directory), state, candidate={
+                "target_cluster_ocid": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.target",
+            })
+            selected_gate = {item["key"]: item for item in step_for(selected, "validate-switchover")["requirements"]}
+            self.assertTrue(selected_gate["promotion-target"]["met"])
 
     def test_expired_inventory_is_visible_but_can_be_refreshed(self):
         with tempfile.TemporaryDirectory() as directory:

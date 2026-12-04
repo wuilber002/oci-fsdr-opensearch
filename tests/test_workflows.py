@@ -201,6 +201,29 @@ class WorkflowTests(unittest.TestCase):
         setup(self.cfg, self.cs, self.labstore, indices, 5, 2, 1, 1)
         inventory(self.cfg, self.cs, self.store)
 
+    def add_third_follower(self):
+        """Extend the offline CCR fixture into a -> b,c fan-out."""
+        ids = {
+            "a": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.cluster-a",
+            "b": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.cluster-b",
+            "c": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.cluster-c",
+        }
+        for name in ("a", "b"):
+            self.cfg["clusters"][name]["id"] = ids[name]
+        cluster_c = copy.deepcopy(self.cfg["clusters"]["b"])
+        cluster_c.update(id=ids["c"], url="https://c.example:9200",
+                         username_env="OPENSEARCH_C_USER", password_env="OPENSEARCH_C_PASSWORD")
+        self.cfg["clusters"]["c"] = cluster_c
+        self.cfg["clusters"]["a"]["remote_aliases"] = {"b": "cluster-b", "c": "cluster-c"}
+        self.cfg["clusters"]["b"]["remote_aliases"] = {"a": "cluster-a", "c": "cluster-c"}
+        self.cfg["clusters"]["c"]["remote_aliases"] = {"a": "cluster-a", "b": "cluster-b"}
+        self.cs["c"] = FakeCluster(self.cfg, "c", self.cs)
+        for index, value in self.cs["b"].data.items():
+            copied = copy.deepcopy(value)
+            copied.update(uuid=uuid.uuid4().hex, follow=("a", index), blocked=True)
+            self.cs["c"].data[index] = copied
+        return ids
+
     def switch(self, resume=False):
         return transition(self.cfg, self.cs, self.store, "switchover", resume=resume)
 
@@ -210,6 +233,32 @@ class WorkflowTests(unittest.TestCase):
     def protect_with_parallelism(self, parallelism):
         return reprotect(self.cfg, self.cs, self.store,
                          parallelism=parallelism)
+
+    def test_multi_follower_promotes_explicit_ocid_and_rebuilds_fanout(self):
+        self.seed()
+        ids = self.add_third_follower()
+        initial = inventory(self.cfg, self.cs, self.store)
+        self.assertEqual(initial["active"], "a")
+        self.assertEqual(initial["followers"], ["b", "c"])
+        with self.assertRaisesRegex(Error, "target_cluster_ocid is required"):
+            transition(self.cfg, self.cs, self.store, "switchover")
+
+        validation = validate_switchover(self.cfg, self.cs, self.store,
+                                         target_cluster_ocid=ids["c"])
+        self.assertEqual(validation["target"], "c")
+        switched = transition(self.cfg, self.cs, self.store, "switchover",
+                              target_cluster_ocid=ids["c"])
+        self.assertEqual(switched["active"], "c")
+        self.assertEqual(switched["transition"]["recovery_members"], ["a", "b"])
+        self.assertTrue(self.cs["a"].data["fsdr-demo-0001"]["blocked"])
+        self.assertTrue(self.cs["b"].data["fsdr-demo-0001"]["blocked"])
+        validate_post_switchover(self.cfg, self.cs, self.store)
+        restored = reprotect(self.cfg, self.cs, self.store, parallelism=2)
+        self.assertEqual(restored["active"], "c")
+        self.assertEqual(set(restored["followers"]), {"a", "b"})
+        for follower in ("a", "b"):
+            self.assertEqual(self.cs[follower].status("fsdr-demo-0001")["status"], "SYNCING")
+            self.assertEqual(self.cs[follower].data["fsdr-demo-0001"]["follow"][0], "c")
 
     def test_setup_and_round_trip(self):
         self.seed()
@@ -409,10 +458,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.store.read()["active"], "a")
         self.assertTrue(self.cs["a"].data["fsdr-demo-0001"]["blocked"])
 
-    def test_failover_requires_fencing_and_data_loss_acknowledgements(self):
+    def test_failover_request_is_the_emergency_authorization(self):
         self.seed()
-        with self.assertRaises(Error):
-            transition(self.cfg, self.cs, self.store, "failover")
+        state = transition(self.cfg, self.cs, self.store, "failover")
+        self.assertEqual(state["active"], "b")
+        self.assertTrue(state["transition"]["fsdr_authorized"])
+        self.assertEqual(state["transition"]["data_loss_accepted_by"], "fsdr_failover_request")
 
     def test_failover_fences_a_reachable_former_primary_before_promotion(self):
         self.seed()

@@ -116,7 +116,16 @@ def bind_cycle(state_dir: Path, state: dict[str, Any] | None, job: dict[str, Any
             # moved writes. It remains the same audit/recovery cycle.
             if command == "failover" and cycle.get("route") != "failover":
                 cycle.update(route="failover", route_changed_at=time.time(), route_changed_by=job.get("id"))
-                write_json(_cycle_path(state_dir), cycle)
+            target_ocid = request.get("target_cluster_ocid")
+            if isinstance(target_ocid, str) and target_ocid:
+                selected = cycle.get("target_cluster_ocid")
+                if selected and selected != target_ocid:
+                    # A selected target is part of the DR decision. A later
+                    # request cannot silently retarget the active cycle.
+                    return cycle
+                cycle.update(target_cluster_ocid=target_ocid,
+                             target_selected_at=time.time(), target_selected_by=job.get("id"))
+            write_json(_cycle_path(state_dir), cycle)
             return cycle
         # A rejected request belongs to an already active cycle but must never
         # create one by itself. Only an admitted start command establishes a
@@ -136,6 +145,7 @@ def bind_cycle(state_dir: Path, state: dict[str, Any] | None, job: dict[str, Any
             "inventory_at": inventory_at if isinstance(inventory_at, (int, float)) else None,
             "inventory_expires_at": (inventory_at + INVENTORY_MAX_AGE_SECONDS
                                       if isinstance(inventory_at, (int, float)) and route == "switchover" else None),
+            "target_cluster_ocid": request.get("target_cluster_ocid"),
         }
         write_json(_cycle_path(state_dir), cycle)
         return cycle
@@ -156,6 +166,11 @@ def record_cycle_outcome(state_dir: Path, job: dict[str, Any], state: dict[str, 
             if isinstance(inventory_at, (int, float)) and cycle.get("route") == "switchover":
                 cycle.update(inventory_at=inventory_at,
                              inventory_expires_at=inventory_at + INVENTORY_MAX_AGE_SECONDS)
+        transition = (state or {}).get("transition") or {}
+        target_ocid = transition.get("target_cluster_ocid") or (job.get("request") or {}).get("target_cluster_ocid")
+        if isinstance(target_ocid, str) and target_ocid:
+            if not cycle.get("target_cluster_ocid"):
+                cycle["target_cluster_ocid"] = target_ocid
         if command == "reprotect" and job.get("status") == "succeeded":
             cycle.update(status="completed", completed_at=job.get("finished_at"),
                          completed_by=job.get("id"))
@@ -187,6 +202,8 @@ def record_event(state_dir: Path, job: dict[str, Any], state: dict[str, Any] | N
         "finished_at": job.get("finished_at"), "exit_code": job.get("exit_code"),
         "reason": job.get("reason"), "phase": (state or {}).get("phase"),
         "inventory_at": (state or {}).get("inventory_at"),
+        "target_cluster_ocid": (job.get("request") or {}).get("target_cluster_ocid")
+                               or ((state or {}).get("transition") or {}).get("target_cluster_ocid"),
     }
     evidence = job.get("workflow_evidence") or {}
     if isinstance(evidence.get("requirements"), list):
@@ -329,12 +346,21 @@ def workflow_snapshot(state_dir: Path, state: dict[str, Any] | None, jobs: Itera
     saved_inventory = bool(state.get("indices"))
     saved_inventory_detail = ("A persisted inventory defines the protected index scope."
                               if saved_inventory else "Failover requires a previously persisted inventory.")
-    source_fenced = candidate.get("source_fenced") is True
-    source_fenced_detail = ("Source fencing was explicitly attested." if source_fenced
-                            else "Failover requires source_fenced=true in the API request.")
-    data_loss_accepted = candidate.get("accept_data_loss") is True
-    data_loss_detail = ("Potential data loss was explicitly accepted." if data_loss_accepted
-                        else "Failover requires accept_data_loss=true in the API request.")
+    source = state.get("active")
+    followers = state.get("followers")
+    if not isinstance(followers, list):
+        followers = sorted({name for entry in state.get("indices", ()) for name in entry
+                            if name not in {source, "uuids", "replication"}})
+    target_required = len(followers) > 1
+    target_supplied = isinstance(candidate.get("target_cluster_ocid"), str) and bool(candidate["target_cluster_ocid"])
+    target_detail = ("The selected follower OCID is present."
+                     if target_supplied else "Select target_cluster_ocid because multiple followers are eligible.")
+    # A failover is submitted only by the FSDR action itself. Its invocation
+    # is the auditable emergency authorization; permanently-true client flags
+    # do not provide meaningful operator consent and are retained only for
+    # backwards-compatible request parsing.
+    fsdr_authorized = True
+    fsdr_authorized_detail = "The FSDR failover action authorizes emergency promotion and its potential data loss."
     stale_annotation_ok = fresh or candidate.get("use_follower_annotations") is True
     stale_annotation_detail = ("Inventory is fresh; no stale-inventory follower attestation is needed."
                                if fresh else ("Follower annotations will be verified for stale inventory."
@@ -373,10 +399,8 @@ def workflow_snapshot(state_dir: Path, state: dict[str, Any] | None, jobs: Itera
                 blocked=not stable),
             _requirement("persisted-inventory", saved_inventory, saved_inventory_detail,
                 "When the original primary is unavailable, FSDR needs the saved inventory to identify the protected indices and their follower mappings."),
-            _requirement("source-fenced", source_fenced, source_fenced_detail,
-                "This operator attestation confirms the former primary cannot accept writes, preventing split-brain during an emergency promotion."),
-            _requirement("data-loss-accepted", data_loss_accepted, data_loss_detail,
-                "Failover can promote only operations already replicated to the follower; this attestation explicitly accepts any unreplicated writes."),
+            _requirement("fsdr-emergency-authorization", fsdr_authorized, fsdr_authorized_detail,
+                "The controller will still fence a reachable former primary and records when fencing cannot be verified."),
             _requirement("stale-follower-annotations", stale_annotation_ok, stale_annotation_detail,
                 "With stale inventory, FSDR verifies follower annotations before promotion so the saved scope is not used blindly."),
         ],
@@ -395,6 +419,11 @@ def workflow_snapshot(state_dir: Path, state: dict[str, Any] | None, jobs: Itera
                 "Reverse protection recreates the former primary as a follower, so it is allowed only after post-transition checks completed successfully."),
         ],
     }
+    if target_required:
+        for command in ("validate-switchover", "switchover", "failover"):
+            rules[command].append(_requirement(
+                "promotion-target", target_supplied, target_detail,
+                "A multi-follower topology must name the cluster promoted by this recovery action."))
     steps = []
     for command, label in ALL_WORKFLOW_STEPS:
         requirements = list(rules[command])

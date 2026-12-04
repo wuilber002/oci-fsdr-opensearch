@@ -217,4 +217,4 @@ class Client:
 
 def clients(cfg, credentials=None):
     return {name: Client(cfg, name, credentials[name] if credentials is not None else None)
-            for name in ("a", "b")}
+            for name in cfg["clusters"]}

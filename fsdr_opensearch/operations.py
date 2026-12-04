@@ -50,7 +50,14 @@ def select_roles(cfg, client, name):
         cfg["clusters"][name][field] = selected
 
 
-def precheck(cfg, cs, names=("a", "b"), require_reverse=True):
+def precheck(cfg, cs, names=None, require_reverse=True, peers=None):
+    """Validate every participating cluster and its required remote aliases.
+
+    ``peers`` narrows alias checks to explicit directed edges.  Without it,
+    all configured peer aliases are checked, which prepares any follower to be
+    selected for a later promotion.
+    """
+    names = tuple(cfg["clusters"] if names is None else names)
     infos = {}
     for name in names:
         client = cs[name]
@@ -61,30 +68,33 @@ def precheck(cfg, cs, names=("a", "b"), require_reverse=True):
         health = client.request("GET", "/_cluster/health")
         if health.get("status") != "green" or health.get("timed_out"):
             raise Error(f"Cluster {name} must be green before the operation")
-        if cfg.get("scope") == "pair":
-            select_roles(cfg, client, name)
+        select_roles(cfg, client, name)
         no_autofollow(client)
         aliases = client.request("GET", "/_remote/info")
-        alias = cfg["clusters"][name]["remote_aliases"].get(other(name))
-        if require_reverse and (not alias or alias not in aliases):
-            peer = other(name)
-            peer_cluster = cfg["clusters"][peer]
-            current_cluster = cfg["clusters"][name]
-            peer_label = peer_cluster.get("display_name", peer)
-            current_label = current_cluster.get("display_name", name)
-            peer_id = f" ({peer_cluster['id']})" if peer_cluster.get("id") else ""
-            raise Error(
-                f"CCR alias for {peer_label}{peer_id} is missing on {name} ({current_label}). "
-                f"In OCI, first configure {peer} to accept {name} under Cross cluster connections > Inbound; "
-                f"then create an Outbound connection on {name} with an alias pointing to {peer}. "
-                "FSDR requires both directions to be prepared for reprotection after the switch."
-            )
+        expected_peers = (peers.get(name, ()) if peers is not None
+                          else (peer for peer in cfg["clusters"] if peer != name))
+        for peer in expected_peers:
+            alias = cfg["clusters"][name]["remote_aliases"].get(peer)
+            if require_reverse and (not alias or alias not in aliases):
+                peer_cluster = cfg["clusters"][peer]
+                current_cluster = cfg["clusters"][name]
+                peer_label = peer_cluster.get("display_name", peer)
+                current_label = current_cluster.get("display_name", name)
+                peer_id = f" ({peer_cluster['id']})" if peer_cluster.get("id") else ""
+                raise Error(
+                    f"CCR alias for {peer_label}{peer_id} is missing on {name} ({current_label}). "
+                    f"In OCI, first configure {peer} to accept {name} under Cross cluster connections > Inbound; "
+                    f"then create an Outbound connection on {name} with an alias pointing to {peer}. "
+                    "FSDR requires both directions to be prepared for reprotection after the switch."
+                )
         # connected=false while idle is diagnostic, not proof of failure.
         LOG.debug("precheck cluster=%s version=%s health=green alias=%s connected=%s uuid=%s",
-                 name, version, alias, aliases.get(alias, {}).get("connected"), info["cluster_uuid"])
+                 name, version, sorted(cfg["clusters"][name]["remote_aliases"].values()),
+                 {alias: item.get("connected") for alias, item in aliases.items()}, info["cluster_uuid"])
         infos[name] = info
-    if len(infos) == 2 and infos["a"]["cluster_uuid"] == infos["b"]["cluster_uuid"]:
-        raise Error("Os dois endpoints apontam para o mesmo cluster")
+    cluster_uuids = [info["cluster_uuid"] for info in infos.values()]
+    if len(cluster_uuids) != len(set(cluster_uuids)):
+        raise Error("Configured endpoints must not point to the same cluster")
     return infos
 
 
@@ -109,33 +119,83 @@ def annotated_indices(client):
     return marked
 
 
-def validate_annotation_scope(cfg, cs, state, source, target):
+def entries_for_target(state, source, target):
+    """CCR edges for one source/target pair in inventory order."""
+    return [entry for entry in state.get("indices", ())
+            if source in entry and target in entry]
+
+
+def follower_keys(state, source=None):
+    """Return the observed followers without deriving a role from key order."""
+    source = state.get("active") if source is None else source
+    saved = state.get("followers")
+    if isinstance(saved, list):
+        return tuple(saved)
+    return tuple(sorted({name for entry in state.get("indices", ()) for name in entry
+                         if name not in {source, "uuids", "replication"}}))
+
+
+def resolve_target(cfg, state, target_cluster_ocid=None):
+    """Resolve an explicit OCI target, retaining omitted-target 1:1 behavior."""
+    source = state.get("active")
+    followers = follower_keys(state, source)
+    if not followers:
+        raise Error("Inventory contains no promotable follower")
+    if target_cluster_ocid is None:
+        if len(followers) != 1:
+            raise Error("target_cluster_ocid is required when inventory has multiple followers")
+        return followers[0]
+    target = next((name for name, cluster in cfg["clusters"].items()
+                   if cluster.get("id") == target_cluster_ocid), None)
+    if target is None:
+        raise Error("target_cluster_ocid does not identify a configured cluster")
+    if target == source:
+        raise Error("target_cluster_ocid identifies the current primary")
+    if target not in followers:
+        raise Error("target_cluster_ocid is not an eligible follower in the current inventory")
+    return target
+
+
+def validate_annotation_scope(cfg, cs, state, source, targets):
     """Require the FSDR marker to cover exactly the discovered CCR scope.
 
     The marker is a mandatory declaration of the DR scope.  The inventory
     remains authoritative for UUIDs, direction and checkpoints, but it must
     never accept a replicated index that was not explicitly marked.
     """
-    leaders = {entry[source] for entry in state["indices"]}
-    followers = {entry[target] for entry in state["indices"]}
-    marked_leaders, marked_followers = annotated_indices(cs[source]), annotated_indices(cs[target])
-    if marked_leaders != leaders or marked_followers != followers:
-        raise Error("FSDR replication marker is required for every CCR index: "
-                    "leaders missing={} extra={}; followers missing={} extra={}. "
-                    "Set _meta.fsdr.replicate=true on each replicated leader index and confirm the mapping on its follower".format(
-                        sorted(leaders - marked_leaders), sorted(marked_leaders - leaders),
-                        sorted(followers - marked_followers), sorted(marked_followers - followers)))
-    return {"mode": "required",
-            "leader_marked": sorted(marked_leaders), "follower_marked": sorted(marked_followers)}
+    targets = tuple(targets)
+    leaders = {entry[source] for entry in state["indices"] if source in entry}
+    marked_leaders = annotated_indices(cs[source])
+    if marked_leaders != leaders:
+        raise Error("FSDR replication marker is required; scope on leader {} differs: missing={} extra={}. "
+                    "Set _meta.fsdr.replicate=true on every protected index and run inventory again".format(
+                        source, sorted(leaders - marked_leaders), sorted(marked_leaders - leaders)))
+    clusters = {source: sorted(marked_leaders)}
+    for target in targets:
+        followers = {entry[target] for entry in entries_for_target(state, source, target)}
+        marked_followers = annotated_indices(cs[target])
+        if marked_followers != followers:
+            raise Error("FSDR replication marker is required; scope on follower {} differs: missing={} extra={}. "
+                        "Set _meta.fsdr.replicate=true on every protected index and run inventory again".format(
+                            target, sorted(followers - marked_followers), sorted(marked_followers - followers)))
+        clusters[target] = sorted(marked_followers)
+    evidence = {"mode": "required", "clusters": clusters}
+    # Preserve the persisted evidence shape used by existing 1:1 deployments.
+    if len(targets) == 1:
+        evidence.update(leader_marked=clusters[source], follower_marked=clusters[targets[0]])
+    return evidence
 
 
 def required_annotation_manifest(state, source, target):
     """Return the annotation evidence persisted by a compliant inventory."""
-    expected_leaders = {entry[source] for entry in state["indices"]}
-    expected_followers = {entry[target] for entry in state["indices"]}
+    expected_leaders = {entry[source] for entry in state["indices"] if source in entry}
+    expected_followers = {entry[target] for entry in entries_for_target(state, source, target)}
     annotation = state.get("annotation") or {}
-    actual_leaders = set(annotation.get("leader_marked", ()))
-    actual_followers = set(annotation.get("follower_marked", ()))
+    clusters = annotation.get("clusters")
+    actual_leaders = set(clusters.get(source, ()) if isinstance(clusters, dict)
+                         else annotation.get("leader_marked", ()))
+    actual_followers = set(clusters.get(target, ()) if isinstance(clusters, dict)
+                           else annotation.get("follower_marked", ()))
     if (annotation.get("mode") != "required" or actual_leaders != expected_leaders
             or actual_followers != expected_followers):
         raise Error("Saved inventory has no complete required FSDR replication-marker evidence; "
@@ -174,14 +234,34 @@ def validate_saved_annotation_scope(cs, state, source, target):
             "follower_marked": sorted(marked_followers)}
 
 
+def validate_live_annotation_scope(cs, state, source, targets):
+    """Verify markers for a graph inventory, including every recovery member."""
+    saved = state.get("annotation") or {}
+    expected = saved.get("clusters")
+    if not isinstance(expected, dict):
+        # State written by an installed 1:1 controller predates graph evidence.
+        if len(targets) == 1:
+            return validate_saved_annotation_scope(cs, state, source, targets[0])
+        raise Error("Saved inventory has no multi-follower FSDR replication-marker evidence; run inventory again")
+    names = (source, *targets)
+    for name in names:
+        wanted = set(expected.get(name, ()))
+        observed = annotated_indices(cs[name])
+        if observed != wanted:
+            raise Error("Live FSDR replication-marker scope differs on {}: missing={} extra={}".format(
+                        name, sorted(wanted - observed), sorted(observed - wanted)))
+    return {"mode": "required", "clusters": {name: list(expected[name]) for name in names}}
+
+
 def inventory(cfg, cs, store, persist=True):
     state = store.read(required=False) or store.new()
     if state["phase"] not in IDLE:
         raise Error("Inventory cannot replace state while setup/DR is in progress")
     precheck(cfg, cs, require_reverse=False)
-    entries, directions, seen = [], set(), set()
-    for target in ("a", "b"):
-        source = other(target)
+    entries, sources = [], set()
+    by_id = {cluster.get("id"): name for name, cluster in cfg["clusters"].items()
+             if cluster.get("id")}
+    for target in cfg["clusters"]:
         for follower_index in cs[target].indices(scoped=False):
             status = cs[target].status(follower_index)
             if status.get("status") == STOPPED:
@@ -191,17 +271,22 @@ def inventory(cfg, cs, store, persist=True):
             if remotes is not None:
                 if alias not in remotes:
                     raise Error(f"CCR alias {alias} on {target} is absent from OCI discovery")
-                if remotes[alias] != cfg["clusters"][source]["id"]:
+                source = by_id.get(remotes[alias])
+                if source is None:
                     LOG.debug("inventory_skip_external_peer cluster=%s index=%s alias=%s", target, follower_index, alias)
+                    continue
+            else:
+                source = next((name for name, configured_alias in
+                               cfg["clusters"][target].get("remote_aliases", {}).items()
+                               if configured_alias == alias), None)
+                if source is None:
+                    LOG.debug("inventory_skip_unknown_peer cluster=%s index=%s alias=%s", target, follower_index, alias)
                     continue
             leader_index = scoped(cfg, status.get("leader_index", ""))
             matching_status(status, cfg, target, source, leader_index)
-            if (source, leader_index) in seen:
-                raise Error("Multiple followers of the same leader make reversal ambiguous")
-            seen.add((source, leader_index))
             if cs[source].status(leader_index).get("status") != STOPPED:
                 raise Error("Chained CCR topology is not supported")
-            directions.add((source, target))
+            sources.add(source)
             details = status.get("syncing_details", {})
             entries.append({source: leader_index, target: scoped(cfg, follower_index),
                             "uuids": {source: cs[source].uuid(leader_index),
@@ -212,34 +297,48 @@ def inventory(cfg, cs, store, persist=True):
                                             "observed_at": time.time()}})
     if not entries:
         raise Error("No CCR exists between the clusters; primary/standby cannot be inferred")
-    if len(directions) != 1:
+    if len(sources) != 1:
         raise Error("CCR exists in both directions for different sets; global primary is ambiguous")
-    source, target = directions.pop()
+    source = sources.pop()
+    targets = tuple(sorted({target for entry in entries for target in cfg["clusters"]
+                            if target != source and target in entry}))
+    protected = {entry[source] for entry in entries}
+    for target in targets:
+        followed = {entry[source] for entry in entries_for_target({"indices": entries}, source, target)}
+        if followed != protected:
+            raise Error("Follower {} does not protect the same FSDR index scope as primary {}; "
+                        "partial fan-out is not supported".format(target, source))
     state["active"] = source
+    state["followers"] = list(targets)
     state["indices"] = entries
     state["inventory_at"] = time.time()
     state["rpo"] = rpo(cfg, state)
-    state["annotation"] = validate_annotation_scope(cfg, cs, state, source, target)
+    state["annotation"] = validate_annotation_scope(cfg, cs, state, source, targets)
     if persist:
         store.write(state)
-    LOG.debug("inventory source=%s target=%s indices=%d persisted=%s", source, target, len(entries), persist)
+    LOG.debug("inventory source=%s followers=%s edges=%d persisted=%s", source, targets, len(entries), persist)
     return state
 
 
-def validate_switchover(cfg, cs, store):
+def validate_switchover(cfg, cs, store, target_cluster_ocid=None):
     """Persist and validate the read-only gates required before a planned swap."""
     state = inventory(cfg, cs, store)
+    target = resolve_target(cfg, state, target_cluster_ocid)
+    source = state["active"]
     # Inventory establishes the direction.  This second check requires the
     # pre-created reverse aliases, which are necessary for reprotect.
-    precheck(cfg, cs, require_reverse=True)
+    precheck(cfg, cs, names=(source, target), require_reverse=True,
+             peers={source: (target,), target: (source,)})
     from .resilience import readiness
-    result = readiness(cfg, state, cs)
+    result = readiness(cfg, state, cs, targets=(target,))
     if not result["ready"]:
         failed = [name for name, passed in result["gates"].items() if not passed]
         raise Error("Switchover pre-validation failed: {}".format(", ".join(failed)))
-    LOG.debug("switchover_prevalidation_passed active=%s indices=%d", state["active"], len(state["indices"]))
+    LOG.debug("switchover_prevalidation_passed active=%s target=%s indices=%d", source, target,
+              len(entries_for_target(state, source, target)))
     return {"validation": "switchover", "ready": True, "active": state["active"],
-            "index_count": len(state["indices"]), "readiness": result}
+            "target": target, "target_cluster_ocid": cfg["clusters"][target].get("id"),
+            "index_count": len(entries_for_target(state, source, target)), "readiness": result}
 
 
 def validate_post_switchover(cfg, cs, store):
@@ -254,12 +353,13 @@ def validate_post_switchover(cfg, cs, store):
     if state.get("phase") != "SERVICE_RESTORED":
         raise Error("Post-validation requires SERVICE_RESTORED; run switchover before reprotect")
     source, target = transition.get("source"), transition.get("target")
-    if source not in ("a", "b") or target != other(source) or state.get("active") != target:
+    members = tuple(transition.get("recovery_members") or (source,))
+    if source not in cfg["clusters"] or target not in cfg["clusters"] or state.get("active") != target:
         raise Error("Transition state is incompatible with the promoted primary")
-    precheck(cfg, cs, require_reverse=True)
-    validate_saved_annotation_scope(cs, state, target, source)
+    precheck(cfg, cs, names=(target, *members), require_reverse=True)
+    validate_live_annotation_scope(cs, state, source, follower_keys(state, source))
     checked = []
-    for entry in state["indices"]:
+    for entry in entries_for_target(state, source, target):
         old_index, new_index = scoped(cfg, entry[source]), scoped(cfg, entry[target])
         assert_uuid(cs[source], old_index, entry["uuids"][source])
         assert_uuid(cs[target], new_index, entry["uuids"][target])
@@ -276,9 +376,23 @@ def validate_post_switchover(cfg, cs, store):
                 new_index, old_count, new_count))
         checked.append({"old_primary_index": old_index, "new_primary_index": new_index,
                         "documents": new_count})
+    # Non-target followers are intentionally not promoted. They may still
+    # have CCR running against the blocked old primary, but must remain
+    # write-blocked until fan-out reprotection recreates them from the target.
+    protected_members = {}
+    for member in members:
+        if member == source:
+            continue
+        member_entries = entries_for_target(state, source, member)
+        for entry in member_entries:
+            follower = scoped(cfg, entry[member])
+            assert_uuid(cs[member], follower, entry["uuids"][member])
+            if not write_blocked(cs[member], follower):
+                raise Error("Index {} on recovery member {} is not write-blocked".format(follower, member))
+        protected_members[member] = len(member_entries)
     LOG.debug("post_switchover_validation_passed active=%s indices=%d", target, len(checked))
     return {"validation": "post_switchover", "ready_for_reprotect": True,
-            "active": target, "indices": checked}
+            "active": target, "indices": checked, "recovery_members": protected_members}
 
 
 def final_checkpoint(client, index):
@@ -370,7 +484,7 @@ def read_transport_failure(exc):
 
 
 def transition(cfg, cs, store, mode, resume=False,
-               source_fenced=False, accept_data_loss=False, allow_stale_inventory=False,
+               target_cluster_ocid=None, source_fenced=False, accept_data_loss=False, allow_stale_inventory=False,
                use_follower_annotations=False):
     state = store.read(required=False)
     annotation_fallback = None
@@ -378,6 +492,8 @@ def transition(cfg, cs, store, mode, resume=False,
         tr = state.get("transition") if state else None
         if not tr or tr["mode"] != mode:
             raise Error("No compatible transition is available to resume")
+        if target_cluster_ocid and cfg["clusters"].get(tr["target"], {}).get("id") != target_cluster_ocid:
+            raise Error("target_cluster_ocid does not match the target frozen in this DR cycle")
         if state["phase"] == "PROTECTION_RESTORED":
             return state
         if state["phase"] not in ("TRANSITION", "SERVICE_RESTORED"):
@@ -389,16 +505,17 @@ def transition(cfg, cs, store, mode, resume=False,
     else:
         if state and state["phase"] not in IDLE:
             raise Error("A transition is pending: use --resume or complete reprotect")
-        if mode == "failover" and not (source_fenced and accept_data_loss):
-            raise Error("Failover requires --source-fenced and --accept-data-loss")
         if mode == "switchover":
             state = inventory(cfg, cs, store)
-            precheck(cfg, cs)
+            target = resolve_target(cfg, state, target_cluster_ocid)
+            source = state["active"]
+            precheck(cfg, cs, names=(source, target), require_reverse=True,
+                     peers={source: (target,), target: (source,)})
         else:
             if not state or not state["indices"]:
                 raise Error("Failover requires previously persisted inventory")
             age = freshness(state, cfg.get("max_inventory_age_seconds", 14400))
-            target = other(state["active"])
+            target = resolve_target(cfg, state, target_cluster_ocid)
             # The primary might be unavailable during failover. The saved
             # inventory proves its marker; the reachable follower is checked
             # live before it can be promoted.
@@ -412,21 +529,28 @@ def transition(cfg, cs, store, mode, resume=False,
             if age["status"] != "fresh" and not (allow_stale_inventory or annotation_fallback):
                 raise Error("Inventory is missing, stale, or future-dated; check status and use "
                             "--allow-stale-inventory or --use-follower-annotations to explicitly accept this risk")
-            precheck(cfg, cs, names=(other(state["active"]),))
-            rpo_result = rpo(cfg, state, {other(state["active"]): cs[other(state["active"])]})
+            precheck(cfg, cs, names=(target,), require_reverse=False)
+            rpo_result = rpo(cfg, state, {target: cs[target]}, targets=(target,))
             if cfg.get("enforce_rpo") and rpo_result["status"] != "within_limit":
                 raise Error("RPO does not meet max_checkpoint_lag; use inventory/readiness and fix replication before failover")
         if not state["indices"]:
             raise Error("Inventory is empty")
-        tr = {"id": uuid.uuid4().hex, "source": state["active"], "target": other(state["active"]),
+        source = state["active"]
+        tr = {"id": uuid.uuid4().hex, "source": source, "target": target,
+              "target_cluster_ocid": cfg["clusters"][target].get("id"),
+              "recovery_members": [name for name in (source, *follower_keys(state, source)) if name != target],
               "mode": mode, "steps": [], "started_at": time.time(),
               "inventory_at": state.get("inventory_at"), "source_fenced": source_fenced,
               "accept_data_loss": accept_data_loss, "allow_stale_inventory": allow_stale_inventory,
+              "fsdr_authorized": mode == "failover",
+              "data_loss_accepted_by": "fsdr_failover_request" if mode == "failover" else None,
               "annotation_fallback": annotation_fallback}
         state.update(phase="TRANSITION", transition=tr)
         store.write(state)
     source, target = tr["source"], tr["target"]
-    entries = state["indices"]
+    entries = entries_for_target(state, source, target)
+    if not entries:
+        raise Error("Selected target has no protected CCR indices")
     source_name = cfg["clusters"][source].get("display_name", source)
     target_name = cfg["clusters"][target].get("display_name", target)
     feedback("%s: %s to %s (%d indices)." %
@@ -469,8 +593,8 @@ def transition(cfg, cs, store, mode, resume=False,
     no_autofollow(cs[target])
     if mode == "failover":
         def fence_source_if_reachable():
-            # A failover can proceed only with the explicit source_fenced
-            # attestation when the old primary is unreachable.  When it is
+            # A failover can proceed under its durable FSDR authorization when
+            # the old primary is unreachable. When it is
             # reachable, FSDR itself must fence every protected index before
             # enabling writes on the promoted cluster.
             try:
@@ -480,7 +604,7 @@ def transition(cfg, cs, store, mode, resume=False,
                     raise
                 tr["source_fence"] = {"status": "externally_attested_unreachable",
                                       "observed_at": time.time(), "detail": "source transport is unavailable"}
-                feedback("Former primary is unreachable; retaining the operator fencing attestation.")
+                feedback("Former primary is unreachable; continuing under FSDR emergency authorization.", "WARN")
                 return False
             for entry in entries:
                 assert_uuid(cs[source], scoped(cfg, entry[source]), entry["uuids"][source])
@@ -540,6 +664,13 @@ def transition(cfg, cs, store, mode, resume=False,
 
 
 def reprotect(cfg, cs, store, parallelism=1):
+    """Rebuild every recovery member as a follower of the promoted target.
+
+    The original inventory is retained until all members are synchronized. This
+    makes a crash safe: progress is durable per ``member/index`` and a resume
+    can reconstruct the same fan-out without guessing a target or deleting a
+    newly created follower.
+    """
     if isinstance(parallelism, bool) or not isinstance(parallelism, int) or parallelism < 1:
         raise Error("reprotect_parallelism must be a positive integer")
     state = store.read()
@@ -549,22 +680,51 @@ def reprotect(cfg, cs, store, parallelism=1):
     if state["phase"] == "PROTECTION_RESTORED":
         return state
     old, new = tr["source"], tr["target"]
-    if state["active"] != new:
+    members = tuple(tr.get("recovery_members") or (old,))
+    if state["active"] != new or new in members:
         raise Error("Current primary is incompatible with the transition")
     precheck(cfg, cs)
-    # Both copies still exist. Verify the marker before the former primary can
-    # be deleted and recreated as a follower.
+    original_followers = follower_keys(state, old)
+    selected_edges = entries_for_target(state, old, new)
+    if not selected_edges:
+        raise Error("Transition target has no saved protected index mapping")
+    leaders = {entry[old]: entry for entry in selected_edges}
     if state["phase"] == "SERVICE_RESTORED":
-        validate_saved_annotation_scope(cs, state, new, old)
+        validate_live_annotation_scope(cs, state, old, original_followers)
     else:
-        required_annotation_manifest(state, old, new)
-        expected_leaders = {entry[new] for entry in state["indices"]}
+        expected_leaders = {entry[new] for entry in selected_edges}
         marked_leaders = annotated_indices(cs[new])
         if marked_leaders != expected_leaders:
             raise Error("Current primary FSDR replication-marker scope differs from saved manifest: "
                         "missing={} extra={}".format(
                             sorted(expected_leaders - marked_leaders),
                             sorted(marked_leaders - expected_leaders)))
+
+    tasks = []
+    for member in members:
+        if member == old:
+            # The source key is the leader side of every original edge, so it
+            # cannot be queried as a follower edge. Its old index name/UUID
+            # comes directly from the selected-target mapping.
+            member_edges = selected_edges
+            if {entry[old] for entry in member_edges} != set(leaders):
+                raise Error("Former primary does not have a complete saved index mapping")
+            for selected in member_edges:
+                tasks.append({"member": member, "follower": selected[old],
+                              "leader": selected[new], "leader_uuid": selected["uuids"][new],
+                              "old_uuid": selected["uuids"][old], "origin": selected})
+        else:
+            member_edges = entries_for_target(state, old, member)
+            if {entry[old] for entry in member_edges} != set(leaders):
+                raise Error("Recovery member {} does not have a complete saved index mapping".format(member))
+            for edge in member_edges:
+                selected = leaders[edge[old]]
+                tasks.append({"member": member, "follower": edge[member],
+                              "leader": selected[new], "leader_uuid": selected["uuids"][new],
+                              "old_uuid": edge["uuids"][member], "origin": edge})
+    if not tasks:
+        raise Error("No recovery members are available for reprotect")
+
     state["phase"] = "REPROTECTING"
     progress = tr.setdefault("reprotect", {})
     recorded_parallelism = tr.setdefault("reprotect_parallelism", parallelism)
@@ -573,84 +733,102 @@ def reprotect(cfg, cs, store, parallelism=1):
             recorded_parallelism))
     store.write(state)
     leader_name = cfg["clusters"][new].get("display_name", new)
-    follower_name = cfg["clusters"][old].get("display_name", old)
-    total = len(state["indices"])
-    feedback("Reprotect: %s remains primary; rebuilding %s as follower (%d indices, parallelism %d)." %
-             (leader_name, follower_name, total, parallelism))
+    total = len(tasks)
+    feedback("Reprotect: %s remains primary; rebuilding %s recovery member(s) (%d index relation(s), parallelism %d)." %
+             (leader_name, len(members), total, parallelism))
 
-    def prepare(position, entry):
-        leader, follower = scoped(cfg, entry[new]), scoped(cfg, entry[old])
-        feedback("Reprotect %d/%d: preparing %s." % (position, total, follower))
-        tr.update(current_step="reprotect", current_index=follower)
+    def progress_key(task):
+        # Keep legacy 1:1 evidence readable while namespacing multi-member work.
+        return task["follower"] if len(members) == 1 else task["member"] + "/" + task["follower"]
+
+    def prepare(position, task):
+        member, follower, leader = task["member"], scoped(cfg, task["follower"]), scoped(cfg, task["leader"])
+        feedback("Reprotect %d/%d: preparing %s on %s." % (position, total, follower, member))
+        tr.update(current_step="reprotect", current_index=member + "/" + follower)
         store.write(state)
-        assert_uuid(cs[new], leader, entry["uuids"][new])
+        assert_uuid(cs[new], leader, task["leader_uuid"])
         if cs[new].status(leader).get("status") != STOPPED:
             raise Error("New primary follows another index; rebuild refused")
-        item = progress.setdefault(follower, {"stage": "pending"})
+        item = progress.setdefault(progress_key(task), {"stage": "pending", "member": member,
+                                                        "follower": follower, "leader": leader})
         if item["stage"] == "pending":
-            assert_uuid(cs[old], follower, entry["uuids"][old])
-            result = cs[old].request("PUT", f"/{follower}/_block/write")
+            assert_uuid(cs[member], follower, task["old_uuid"])
+            result = cs[member].request("PUT", f"/{follower}/_block/write")
             if not result.get("acknowledged"):
-                raise Error("Write block was not acknowledged on the former primary")
-            # ``shards_acknowledged`` can be false while the setting itself was
-            # applied.  The durable safety condition is reading that setting
-            # back before authorizing deletion of the old copy.
-            if not write_blocked(cs[old], follower):
-                raise Error("Write block did not become active on the former primary")
-            # Persist intent BEFORE DELETE; on retry absence is only accepted for this phase.
-            item.update(stage="delete_intent", old_uuid=entry["uuids"][old])
+                raise Error("Write block was not acknowledged on recovery member {}".format(member))
+            if not write_blocked(cs[member], follower):
+                raise Error("Write block did not become active on recovery member {}".format(member))
+            item.update(stage="delete_intent", old_uuid=task["old_uuid"])
             store.write(state)
         if item["stage"] == "delete_intent":
-            if cs[old].exists(follower):
-                assert_uuid(cs[old], follower, item["old_uuid"])
-                LOG.warning("index_delete cluster=%s index=%s uuid=%s", old, follower, item["old_uuid"])
-                cs[old].request("DELETE", f"/{follower}")
+            if cs[member].exists(follower):
+                assert_uuid(cs[member], follower, item["old_uuid"])
+                LOG.warning("index_delete cluster=%s index=%s uuid=%s", member, follower, item["old_uuid"])
+                cs[member].request("DELETE", f"/{follower}")
             item["stage"] = "start_intent"
             store.write(state)
         if item["stage"] == "start_intent":
-            if cs[old].exists(follower):
-                status = cs[old].status(follower)
-                matching_status(status, cfg, old, new, leader)
+            if cs[member].exists(follower):
+                status = cs[member].status(follower)
+                matching_status(status, cfg, member, new, leader)
                 if status.get("status") == STOPPED:
                     raise Error("Index was externally recreated; it will not be removed")
             else:
-                cs[old].start(follower, new, leader)
-            item.update(stage="following", new_uuid=cs[old].wait_index(follower))
-            entry["uuids"][old] = item["new_uuid"]
+                cs[member].start(follower, new, leader)
+            item.update(stage="following", new_uuid=cs[member].wait_index(follower))
             store.write(state)
-        assert_uuid(cs[old], follower, item["new_uuid"])
-        return follower, item
+        assert_uuid(cs[member], follower, item["new_uuid"])
+        task["new_uuid"] = item["new_uuid"]
+        return item
 
-    # Starting a follower initiates its remote recovery.  A batch is fully
-    # synchronized before the next one starts, so this is a hard upper bound
-    # on concurrent CCR bootstraps and their network/I/O/shard pressure.
-    for first in range(0, total, parallelism):
-        batch = []
-        for position, entry in enumerate(state["indices"][first:first + parallelism], start=first + 1):
-            follower, item = prepare(position, entry)
-            if item["stage"] != "synced":
-                batch.append((position, entry, follower, item))
-        if not batch:
-            continue
-        positions = "{}/{}".format(batch[0][0], total)
-        if len(batch) > 1:
-            positions = "{}-{}/{}".format(batch[0][0], batch[-1][0], total)
-        feedback("Reprotect batch %s: synchronizing %d index/indices." % (positions, len(batch)))
-        wait_sync(cfg, cs, [item[1] for item in batch], new, old,
-                  "Reprotect batch {}".format(positions))
-        for _position, _entry, _follower, item in batch:
-            item.update(stage="synced", synced_at=time.time())
-        store.write(state)
-    wait_sync(cfg, cs, state["indices"], new, old, "Validating restored protection")
-    state["annotation"] = validate_saved_annotation_scope(cs, state, new, old)
-    # Reprotect verifies and rebuilds CCR, but it is not an inventory
-    # collection. Keep inventory_at as the timestamp of the last explicit
-    # inventory so fresh-inventory gates and the dashboard age remain honest.
+    rebuilt = []
+    for member in members:
+        member_tasks = [task for task in tasks if task["member"] == member]
+        for first in range(0, len(member_tasks), parallelism):
+            batch = []
+            for task in member_tasks[first:first + parallelism]:
+                position = tasks.index(task) + 1
+                item = prepare(position, task)
+                if item["stage"] != "synced":
+                    batch.append((task, item))
+            if not batch:
+                continue
+            positions = "{}/{}".format(tasks.index(batch[0][0]) + 1, total)
+            if len(batch) > 1:
+                positions = "{}-{}/{}".format(tasks.index(batch[0][0]) + 1, tasks.index(batch[-1][0]) + 1, total)
+            feedback("Reprotect batch %s on %s: synchronizing %d index/indices." %
+                     (positions, member, len(batch)))
+            sync_entries = [{new: task["leader"], member: task["follower"],
+                             "uuids": {new: task["leader_uuid"], member: task["new_uuid"]}}
+                            for task, _item in batch]
+            wait_sync(cfg, cs, sync_entries, new, member, "Reprotect batch {}".format(positions))
+            for _task, item in batch:
+                item.update(stage="synced", synced_at=time.time())
+            store.write(state)
+        rebuilt.extend(member_tasks)
+
+    new_entries = []
+    for task in rebuilt:
+        status = cs[task["member"]].status(task["follower"])
+        details = status.get("syncing_details", {})
+        new_entries.append({new: task["leader"], task["member"]: task["follower"],
+                            "uuids": {new: task["leader_uuid"], task["member"]: task["new_uuid"]},
+                            "replication": {"status": status.get("status"),
+                                            "leader_checkpoint": details.get("leader_checkpoint"),
+                                            "follower_checkpoint": details.get("follower_checkpoint"),
+                                            "observed_at": time.time()}})
+    state["indices"] = new_entries
+    state["followers"] = list(members)
+    for member in members:
+        member_entries = entries_for_target(state, new, member)
+        wait_sync(cfg, cs, member_entries, new, member,
+                  "Validating restored protection on {}".format(member))
+    state["annotation"] = validate_annotation_scope(cfg, cs, state, new, members)
     state.update(phase="PROTECTION_RESTORED")
     tr["protection_restored_at"] = time.time()
     tr.update(current_step=None, current_index=None)
     store.write(state)
-    LOG.debug("PROTECTION_RESTORED leader=%s follower=%s", new, old)
-    feedback("Reverse protection restored: %s replicates %d indices from %s." %
-             (follower_name, total, leader_name))
+    LOG.debug("PROTECTION_RESTORED leader=%s followers=%s", new, members)
+    feedback("Reverse protection restored: %d follower cluster(s) replicate %d index relation(s) from %s." %
+             (len(members), total, leader_name))
     return state

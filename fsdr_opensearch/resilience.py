@@ -5,7 +5,6 @@ import time
 
 from .core import Error
 from .reporting import freshness
-from .core import other
 
 
 def checkpoint_lag(status):
@@ -16,21 +15,27 @@ def checkpoint_lag(status):
     return max(leader - follower, 0)
 
 
-def rpo(cfg, state, clients=None):
+def rpo(cfg, state, clients=None, targets=None):
     """Return replication lag without treating equal document counts as proof."""
     state = state or {}
-    source, target = state.get("active"), other(state.get("active")) if state.get("active") in ("a", "b") else None
+    source = state.get("active")
     rows = []
+    selected_targets = set(targets) if targets is not None else None
     for entry in state.get("indices", []):
-        saved = entry.get("replication", {})
-        status = saved
-        if clients and target:
-            status = clients[target].status(entry[target])
-        lag = checkpoint_lag(status)
-        rows.append({"leader": entry.get(source) if source else None,
-                     "follower": entry.get(target) if target else None,
-                     "status": status.get("status") if isinstance(status, dict) else None,
-                     "lag_operations": lag})
+        entry_targets = [name for name in entry if name not in {source, "uuids", "replication"}]
+        for target in entry_targets:
+            if selected_targets is not None and target not in selected_targets:
+                continue
+            saved = entry.get("replication", {})
+            status = saved
+            if clients and target in clients:
+                status = clients[target].status(entry[target])
+            lag = checkpoint_lag(status)
+            rows.append({"leader_cluster": source, "follower_cluster": target,
+                         "leader": entry.get(source) if source else None,
+                         "follower": entry.get(target),
+                         "status": status.get("status") if isinstance(status, dict) else None,
+                         "lag_operations": lag})
     known = [row["lag_operations"] for row in rows if row["lag_operations"] is not None]
     max_lag = max(known) if known else None
     limit = cfg.get("max_checkpoint_lag", 0)
@@ -71,8 +76,8 @@ def snapshots(cfg, state, clients):
             "clusters": clusters}
 
 
-def readiness(cfg, state, clients):
-    rpo_result = rpo(cfg, state, clients)
+def readiness(cfg, state, clients, targets=None):
+    rpo_result = rpo(cfg, state, clients, targets=targets)
     snapshot_result = snapshots(cfg, state, clients)
     inventory_result = freshness(state, cfg.get("max_inventory_age_seconds", 14400))
     gates = [inventory_result["status"] == "fresh"]

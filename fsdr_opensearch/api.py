@@ -64,6 +64,7 @@ class OperationRequest(BaseModel):
     retention_days: Optional[int] = Field(default=None, ge=1)
     leader_role: Optional[str] = None
     follower_role: Optional[str] = None
+    target_cluster_ocid: Optional[str] = None
     resume: bool = False
     source_fenced: bool = False
     accept_data_loss: bool = False
@@ -83,6 +84,8 @@ class OperationRequest(BaseModel):
             raise ValueError("unsupported command")
         if self.resume and self.command not in {"switchover", "failover"}:
             raise ValueError("resume applies only to switchover or failover")
+        if self.command not in {"switchover", "failover", "validate-switchover"} and self.target_cluster_ocid:
+            raise ValueError("target_cluster_ocid applies only to validate-switchover, switchover, or failover")
         if self.command != "failover" and any((self.source_fenced, self.accept_data_loss,
                                                   self.allow_stale_inventory, self.use_follower_annotations)):
             raise ValueError("failover attestation fields apply only to failover")
@@ -115,6 +118,7 @@ def command_arguments(request: OperationRequest):
         "poll_interval": "--poll-interval", "max_inventory_age_hours": "--max-inventory-age-hours",
         "retention_days": "--retention-days", "leader_role": "--leader-role",
         "follower_role": "--follower-role", "reprotect_parallelism": "--reprotect-parallelism",
+        "target_cluster_ocid": "--target-cluster-ocid",
     }
     for field, flag in options.items():
         if data.get(field) is not None:
@@ -1114,7 +1118,7 @@ def _monitor_snapshot(configured, state_dir, state):
             "see the controller logs if it persists.".format(type(exc).__name__))
         return base
     observed_directions = set()
-    for name in ("a", "b"):
+    for name in cfg["clusters"]:
         cluster = cfg["clusters"][name]
         view = {"name": cluster["display_name"], "id": cluster["id"],
                 "role": "primary" if state.get("active") == name else "follower",
@@ -1152,10 +1156,12 @@ def _monitor_snapshot(configured, state_dir, state):
         except Exception:
             health_indices = {}
         cluster_block = _cluster_write_block(cluster_settings)
+        seen_indices = set()
         for entry in state.get("indices", []):
             index = entry.get(name)
-            if not index:
+            if not index or index in seen_indices:
                 continue
+            seen_indices.add(index)
             meta = mappings.get(index, {}).get("mappings", {}).get("_meta", {})
             marker = meta.get("fsdr", {}) if isinstance(meta, dict) else {}
             item = {"index": index, "documents": None, "replication": None, "error": None,
@@ -1168,7 +1174,17 @@ def _monitor_snapshot(configured, state_dir, state):
                 view["documents"] += item["documents"]
                 status = cs[name].status(index)
                 if status.get("status") == "SYNCING":
-                    observed_directions.add(("b" if name == "a" else "a", name))
+                    alias = status.get("leader_alias")
+                    leader = next((peer for peer, configured_alias in
+                                   cluster.get("remote_aliases", {}).items()
+                                   if configured_alias == alias), None)
+                    # Observer fixtures and schema-2 discovery records do not
+                    # retain aliases. The only safe compatibility inference is
+                    # the historical two-cluster topology.
+                    if leader is None and len(cfg["clusters"]) == 2:
+                        leader = next(peer for peer in cfg["clusters"] if peer != name)
+                    if leader:
+                        observed_directions.add((leader, name))
                 is_follower = state.get("active") != name
                 if is_follower:
                     details = status.get("syncing_details", {})
@@ -1190,10 +1206,17 @@ def _monitor_snapshot(configured, state_dir, state):
         base["clusters"][name] = view
     base["topology_directions"] = ["{}->{}".format(source, target)
                                    for source, target in sorted(observed_directions)]
-    if state.get("active") in {"a", "b"}:
-        directions = {("a", "b"), ("b", "a")}
-        base["topology"] = ("bidirectional" if directions.issubset(observed_directions)
-                            else "unidirectional")
+    if state.get("active") in cfg["clusters"]:
+        active = state["active"]
+        followers = set(state.get("followers") or ())
+        if not followers:
+            followers = {target for source, target in observed_directions if source == active}
+        expected = {(active, target) for target in followers}
+        reverse = any((target, source) in observed_directions
+                      for source, target in observed_directions)
+        base["topology"] = ("bidirectional" if reverse
+                            else "unidirectional" if expected and expected.issubset(observed_directions)
+                            else "degraded" if expected else "unavailable")
     return base
 
 

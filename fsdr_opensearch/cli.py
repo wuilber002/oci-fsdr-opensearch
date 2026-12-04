@@ -9,9 +9,10 @@ import sys
 import time
 
 from .client import clients
-from .cloud import (Cloud, default_state_dir, discover, ocid, pair_identity,
+from .cloud import (Cloud, default_state_dir, discover, ocid, topology_identity,
                     read_cache, runtime_config, save_cache)
-from .core import BusyError, Error, LOG, Store, archive, configure_logging, feedback, write_json
+from .core import (BusyError, Error, LOG, Store, archive, cluster_keys,
+                   configure_logging, feedback, write_json)
 from .evidence import stage_and_publish
 from .operations import (inventory, precheck, reprotect, transition,
                          validate_post_switchover, validate_switchover)
@@ -83,9 +84,13 @@ def parser():
         cmd.add_argument("--follower-role", help="override for a custom CCR role mapped on both clusters")
         if name in ("switchover", "failover"):
             cmd.add_argument("--resume", action="store_true")
+            cmd.add_argument("--target-cluster-ocid",
+                             help="OCI OCID of the follower selected for promotion; required when multiple followers exist")
         if name == "failover":
-            cmd.add_argument("--source-fenced", action="store_true", help="attest external isolation of the former primary")
-            cmd.add_argument("--accept-data-loss", action="store_true")
+            cmd.add_argument("--source-fenced", action="store_true",
+                             help="legacy compatibility field; FSDR failover invocation is the authorization")
+            cmd.add_argument("--accept-data-loss", action="store_true",
+                             help="legacy compatibility field; FSDR failover invocation records acceptance")
             cmd.add_argument("--allow-stale-inventory", action="store_true", help="explicitly accept stale/invalid inventory")
             cmd.add_argument("--use-follower-annotations", action="store_true",
                              help="for stale inventory, require matching _meta.fsdr annotations on the follower")
@@ -121,8 +126,8 @@ def apply_system_config_default(args):
 def bootstrap(args, directory, log_dir):
     cloud = Cloud(timeout=args.request_timeout)
     by_id = cloud.credentials(args.secret_id)
-    names = dict(zip(("a", "b"), sorted(by_id)))
-    state_cfg = {"state_dir": str(directory), "identity": pair_identity(by_id), "state_schema": 2}
+    names = dict(zip(cluster_keys(len(by_id)), sorted(by_id)))
+    state_cfg = {"state_dir": str(directory), "identity": topology_identity(by_id), "state_schema": 3}
     existing = Store(state_cfg).read(required=False)
     allowed = set()
     if args.command == "failover" and existing:
@@ -313,12 +318,14 @@ def main(argv=None):
                         result = readiness(cfg, state, cs)
                     elif args.command == "validate-switchover":
                         feedback("Validating health, CCR, inventory, and switchover readiness.")
-                        result = validate_switchover(cfg, cs, store)
+                        result = validate_switchover(cfg, cs, store,
+                                                     target_cluster_ocid=args.target_cluster_ocid)
                     elif args.command == "validate-post-switchover":
                         feedback("Validating promoted primary, write blocks, and document counts.")
                         result = validate_post_switchover(cfg, cs, store)
                     elif args.command in ("switchover", "failover"):
                         result = transition(cfg, cs, store, args.command, resume=args.resume,
+                                            target_cluster_ocid=args.target_cluster_ocid,
                                             source_fenced=getattr(args, "source_fenced", False),
                                             accept_data_loss=getattr(args, "accept_data_loss", False),
                                             allow_stale_inventory=getattr(args, "allow_stale_inventory", False),

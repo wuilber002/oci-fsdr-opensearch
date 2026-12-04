@@ -23,8 +23,8 @@ OCI OpenSearch FSDR
 
 OCI OpenSearch FSDR is a container-first controller for planned switchover,
 failover, reverse protection, inventory and evidence collection for an OCI
-OpenSearch CCR pair. It uses OCI Instance Principal to read one Vault Secret
-that identifies both clusters and contains their internal OpenSearch
+OpenSearch CCR topology. It uses OCI Instance Principal to read one Vault Secret
+that identifies two or more clusters and contains their internal OpenSearch
 credentials.
 
 The supported deployment uses Podman and a local-only HTTPS API on TCP 1604.

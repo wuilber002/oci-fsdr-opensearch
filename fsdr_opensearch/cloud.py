@@ -11,7 +11,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .core import Error, LOG, other, redact_secrets, write_json
+from .core import Error, LOG, cluster_keys, redact_secrets, write_json
 
 
 def ocid(value, resource_type):
@@ -31,8 +31,8 @@ def decode_credentials(content):
     if isinstance(document, list):
         redact_secrets([entry.get("credencial", {}).get("pass") for entry in document
                         if isinstance(entry, dict) and isinstance(entry.get("credencial"), dict)])
-    if not isinstance(document, list) or len(document) != 2:
-        raise Error("Secret deve conter uma lista com exatamente dois clusters")
+    if not isinstance(document, list) or len(document) < 2:
+        raise Error("Secret must contain a list with at least two clusters")
     result = {}
     for entry in document:
         if not isinstance(entry, dict):
@@ -50,8 +50,16 @@ def decode_credentials(content):
     return result
 
 
-def pair_identity(ids):
+def topology_identity(ids):
+    """Identity of the configured cluster set, independent of current roles."""
+    # Keep the established pair identity salt so schema-2 installations can
+    # migrate their state in place when the controller gains fan-out support.
     return hashlib.sha256(json.dumps(["dr-v2", *sorted(ids)]).encode()).hexdigest()
+
+
+def pair_identity(ids):
+    """Compatibility alias retained for callers and persisted pair state."""
+    return topology_identity(ids)
 
 
 def default_state_dir(secret_id):
@@ -189,7 +197,8 @@ def read_cache(directory, secret_id):
     if data.get("schema") != 1 or data.get("secret_id") != secret_id:
         raise Error("Discovery cache is incompatible with the Secret")
     clusters = data.get("clusters")
-    if not isinstance(clusters, dict) or set(clusters) != {"a", "b"}:
+    if (not isinstance(clusters, dict) or len(clusters) < 2
+            or any(not isinstance(name, str) for name in clusters)):
         raise Error("Discovery cache is incomplete; run inventory again")
     return data
 
@@ -202,7 +211,7 @@ def discover(cloud, secret_id, credentials, directory, cached_allowed=()):
         raise Error("Cluster pair in Secret changed; use a new state directory")
     previous_by_id = {value["id"]: value for value in previous["clusters"].values()} if previous else {}
     selected = {}
-    for name, cluster_id in zip(("a", "b"), ids):
+    for name, cluster_id in zip(cluster_keys(len(ids)), ids):
         try:
             selected[name] = cloud.cluster(cluster_id)
         except CloudError as exc:
@@ -218,18 +227,24 @@ def discover(cloud, secret_id, credentials, directory, cached_allowed=()):
 def runtime_config(discovery, directory, log_dir, ca_file=None, leader_role=None, follower_role=None):
     clusters = {}
     for name, source in discovery["clusters"].items():
-        peer = discovery["clusters"][other(name)]["id"]
-        aliases = sorted(alias for alias, remote in source["remote_ocids"].items() if remote == peer)
+        aliases_by_peer = {}
+        for peer, peer_data in discovery["clusters"].items():
+            if peer == name:
+                continue
+            aliases = sorted(alias for alias, remote in source["remote_ocids"].items()
+                             if remote == peer_data["id"])
+            if aliases:
+                aliases_by_peer[peer] = aliases[0]
         clusters[name] = dict(source, ca_file=ca_file,
-                              remote_aliases={other(name): aliases[0]} if aliases else {},
+                              remote_aliases=aliases_by_peer,
                               leader_role=leader_role, follower_role=follower_role)
     versions = {value["version"] for value in clusters.values()}
     if len(versions) != 1:
         raise Error("CCR reversal requires the same version on both clusters")
-    if len({value["url"] for value in clusters.values()}) != 2:
-        raise Error("OCI endpoints for both clusters are identical")
-    return {"scope": "pair", "clusters": clusters, "state_schema": 2,
-            "identity": pair_identity(c["id"] for c in clusters.values()),
+    if len({value["url"] for value in clusters.values()}) != len(clusters):
+        raise Error("OCI endpoints for configured clusters must differ")
+    return {"scope": "topology", "clusters": clusters, "state_schema": 3,
+            "identity": topology_identity(c["id"] for c in clusters.values()),
             "expected_version": next(iter(versions)), "state_dir": str(directory),
             "log_dir": str(log_dir), "request_timeout": 20, "read_retries": 2,
             "wait_timeout": 1800, "poll_interval": 2}
