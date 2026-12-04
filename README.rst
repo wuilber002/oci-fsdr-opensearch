@@ -60,6 +60,7 @@ Documentation
 * `Recovery-path diagrams <docs/WORKFLOWS.md>`_
 * `Future DR drill implementation plan <docs/DRILL_PLAN.rst>`_
 * `Multi-follower topology design and delivery plan <docs/MULTI_FOLLOWER_PLAN.rst>`_
+* `OCI three-cluster multi-follower lab validation <docs/MULTI_FOLLOWER_LAB.rst>`_
 * `Instance Principal IAM requirements <docs/IAM.rst>`_
 * ``secret.example.json``: expected Vault Secret payload.
 * ``docs/REMOTE_EVIDENCE.rst``: durable Object Storage evidence for ephemeral FSDR runners.

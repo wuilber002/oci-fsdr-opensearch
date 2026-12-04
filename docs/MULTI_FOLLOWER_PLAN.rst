@@ -14,9 +14,9 @@ recovery-member fan-out during ``reprotect``. The failover action itself is
 recorded as FSDR authorization; legacy attestation fields remain parseable for
 compatibility only.
 
-The remaining validation work is to exercise the topology against an OCI
-three-cluster lab and complete the operational migration/installer guidance
-before merge.
+The migration and installer guidance are complete. Final approval still requires
+the OCI three-cluster lab procedure in ``docs/MULTI_FOLLOWER_LAB.rst`` to be
+executed with valid laboratory credentials before merge.
 
 Objective
 ---------
