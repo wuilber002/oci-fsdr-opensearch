@@ -181,11 +181,22 @@ disclose state and is deliberately unauthenticated for local health checks.
 Supported commands and execution mode
 -------------------------------------
 
-The API accepts ``discover``, ``precheck``, ``inventory``, ``readiness``,
+The API accepts ``discover``, ``doctor``, ``precheck``, ``inventory``, ``readiness``,
 ``validate-switchover``, ``switchover``, ``validate-post-switchover``,
 ``reprotect``, ``failover``, ``status`` and ``cleanup``. Request properties
 match the controller flags, including ``resume``,
 ``reprotect_parallelism``.
+
+``doctor`` is read-only and does not open a DR cycle or persist a new inventory.
+It reports every configured cluster's reachability, version, green health, CCR
+roles, disabled auto-follow setting, required remote aliases and unique cluster
+UUID. Run it after installing a new topology, or before handing a new follower
+to the FSDR workflow::
+
+    /opt/oci-fsdr-opensearch/bin/fsdr-job.sh doctor
+
+It exits non-zero when any prerequisite is missing, while its structured result
+lists all discovered issues instead of stopping at the first one.
 
 ``switchover``, ``failover`` and ``reprotect`` execute immediately because
 the API is the OCI FSDR automation interface. The API rejects the obsolete

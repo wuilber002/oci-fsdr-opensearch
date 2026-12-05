@@ -18,6 +18,16 @@ The migration and installer guidance are complete. Final approval still requires
 the OCI three-cluster lab procedure in ``docs/MULTI_FOLLOWER_LAB.rst`` to be
 executed with valid laboratory credentials before merge.
 
+Pre-lab hardening
+-----------------
+
+The branch includes a read-only ``doctor`` command that verifies all declared
+members and every required directed CCR alias without opening a DR cycle. OCI
+Object Storage manifests also contain the schema, observed active/follower set,
+configured OCID-to-key map and frozen recovery transition context, alongside
+their existing artifact hashes. These controls are testable with the current
+two-cluster environment; only fan-out behavior against OCI remains pending.
+
 Objective
 ---------
 

@@ -98,6 +98,103 @@ def precheck(cfg, cs, names=None, require_reverse=True, peers=None):
     return infos
 
 
+def doctor(cfg, cs):
+    """Collect a non-mutating, per-cluster readiness report for an FSDR run.
+
+    Unlike :func:`precheck`, this deliberately continues after an individual
+    failure.  Operators can therefore correct all missing aliases, role maps,
+    health and version issues before a recovery cycle is opened.  It only uses
+    read APIs and never creates inventory or changes durable DR state.
+    """
+    required = {name: tuple(peer for peer in cfg["clusters"] if peer != name)
+                for name in cfg["clusters"]}
+    report, issues, uuids = {}, [], {}
+
+    def problem(name, check, exc):
+        message = str(exc)
+        report[name]["checks"][check] = {"ok": False, "detail": message}
+        issues.append({"cluster": name, "check": check, "detail": message})
+
+    for name, client in cs.items():
+        item = {"cluster_ocid": cfg["clusters"][name].get("id"), "checks": {}}
+        report[name] = item
+        try:
+            info = client.request("GET", "/")
+            version = info["version"]["number"]
+            uuid = info["cluster_uuid"]
+            item["version"] = version
+            item["cluster_uuid"] = uuid
+            item["checks"]["identity"] = {"ok": True, "detail": "cluster responded"}
+            if version != cfg["expected_version"]:
+                raise Error("version {} does not match expected {}".format(version, cfg["expected_version"]))
+            item["checks"]["version"] = {"ok": True, "detail": version}
+            uuids.setdefault(uuid, []).append(name)
+        except Exception as exc:
+            problem(name, "identity_or_version", exc)
+
+        try:
+            health = client.request("GET", "/_cluster/health")
+            healthy = health.get("status") == "green" and not health.get("timed_out")
+            item["checks"]["health"] = {"ok": healthy, "detail": health.get("status", "unknown")}
+            if not healthy:
+                issues.append({"cluster": name, "check": "health",
+                               "detail": "cluster must be green and not timed out"})
+        except Exception as exc:
+            problem(name, "health", exc)
+
+        try:
+            roles = client.request("GET", "/_plugins/_security/authinfo").get("roles", [])
+            missing = [kind for kind in ("leader", "follower") if not any(
+                role in roles for role in ([cfg["clusters"][name].get(kind + "_role")]
+                                    if cfg["clusters"][name].get(kind + "_role") else
+                                    ["cross_cluster_replication_{}_full_access".format(kind), "all_access"]))]
+            item["checks"]["roles"] = {"ok": not missing,
+                                        "detail": "all required roles available" if not missing else "missing " + ", ".join(missing)}
+            if missing:
+                issues.append({"cluster": name, "check": "roles", "detail": item["checks"]["roles"]["detail"]})
+        except Exception as exc:
+            problem(name, "roles", exc)
+
+        try:
+            stats = client.request("GET", "/_plugins/_replication/autofollow_stats")
+            active = stats.get("autofollow_stats")
+            ok = isinstance(active, list) and not active
+            item["checks"]["autofollow"] = {"ok": ok,
+                                             "detail": "disabled" if ok else "auto-follow must be disabled"}
+            if not ok:
+                issues.append({"cluster": name, "check": "autofollow", "detail": item["checks"]["autofollow"]["detail"]})
+        except Exception as exc:
+            problem(name, "autofollow", exc)
+
+        try:
+            aliases = client.request("GET", "/_remote/info")
+            missing = [peer for peer in required[name]
+                       if cfg["clusters"][name]["remote_aliases"].get(peer) not in aliases]
+            item["checks"]["remote_aliases"] = {
+                "ok": not missing,
+                "detail": "all configured peers available" if not missing else "missing aliases for " + ", ".join(missing),
+                "expected_peers": list(required[name]),
+            }
+            if missing:
+                issues.append({"cluster": name, "check": "remote_aliases",
+                               "detail": item["checks"]["remote_aliases"]["detail"]})
+        except Exception as exc:
+            problem(name, "remote_aliases", exc)
+
+    for uuid, names in uuids.items():
+        if len(names) > 1:
+            detail = "configured endpoints resolve to the same cluster UUID"
+            for name in names:
+                report[name]["checks"]["unique_uuid"] = {"ok": False, "detail": detail}
+                issues.append({"cluster": name, "check": "unique_uuid", "detail": detail})
+        else:
+            report[names[0]]["checks"]["unique_uuid"] = {"ok": True, "detail": uuid}
+
+    return {"ready": not issues, "topology": {"cluster_count": len(cfg["clusters"]),
+                                                   "required_directed_connections": len(cfg["clusters"]) * (len(cfg["clusters"]) - 1)},
+            "clusters": report, "issues": issues}
+
+
 def scoped(cfg, value):
     # Membership in the CCR manifest defines DR scope; never a demo prefix.
     return index_name(value)

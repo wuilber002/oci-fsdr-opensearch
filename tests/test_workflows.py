@@ -27,7 +27,7 @@ from opensearch_lab.cloud import discover_runtime as lab_discover_runtime
 from opensearch_lab.cleanup import cleanup as lab_cleanup
 from opensearch_lab.setup import setup
 from opensearch_lab.topology import observe_writer
-from fsdr_opensearch.operations import (STOPPED, inventory, precheck, reprotect, transition,
+from fsdr_opensearch.operations import (STOPPED, doctor, inventory, precheck, reprotect, transition,
                                         validate_post_switchover, validate_switchover)
 
 
@@ -200,6 +200,21 @@ class WorkflowTests(unittest.TestCase):
     def seed(self, indices=2):
         setup(self.cfg, self.cs, self.labstore, indices, 5, 2, 1, 1)
         inventory(self.cfg, self.cs, self.store)
+
+    def test_doctor_reports_ready_two_cluster_topology(self):
+        result = doctor(self.cfg, self.cs)
+        self.assertTrue(result["ready"])
+        self.assertEqual(result["topology"]["cluster_count"], 2)
+        self.assertEqual(result["topology"]["required_directed_connections"], 2)
+        self.assertEqual(result["issues"], [])
+
+    def test_doctor_reports_each_missing_alias_without_stopping(self):
+        self.cs["a"].request = lambda method, path, *args, **kwargs: (
+            {} if path == "/_remote/info" else FakeCluster.request(self.cs["a"], method, path, *args, **kwargs))
+        result = doctor(self.cfg, self.cs)
+        self.assertFalse(result["ready"])
+        self.assertEqual(result["clusters"]["a"]["checks"]["remote_aliases"]["detail"], "missing aliases for b")
+        self.assertTrue(result["clusters"]["b"]["checks"]["remote_aliases"]["ok"])
 
     def add_third_follower(self):
         """Extend the offline CCR fixture into a -> b,c fan-out."""

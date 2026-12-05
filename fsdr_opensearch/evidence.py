@@ -65,6 +65,31 @@ def _digest(path):
     return digest.hexdigest()
 
 
+def _topology_context(directory, report):
+    """Extract password-free topology and recovery context for the manifest."""
+    try:
+        state = json.loads((Path(directory) / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        state = {}
+    state = state if isinstance(state, dict) else {}
+    transition = state.get("transition") if isinstance(state.get("transition"), dict) else {}
+    clusters = report.get("clusters") if isinstance(report, dict) else {}
+    members = []
+    if isinstance(clusters, dict):
+        for key, cluster in sorted(clusters.items()):
+            if isinstance(cluster, dict):
+                members.append({"key": key, "ocid": cluster.get("id"),
+                                "display_name": cluster.get("display_name")})
+    return {
+        "state_schema": state.get("schema"),
+        "active": state.get("active"),
+        "followers": state.get("followers") if isinstance(state.get("followers"), list) else [],
+        "clusters": members,
+        "transition": {key: transition.get(key) for key in
+                       ("id", "mode", "source", "target", "target_cluster_ocid", "recovery_members")},
+    }
+
+
 def _create_bundle(directory, secret_id, prefix, report, job_log_path=None):
     """Stage one immutable bundle locally before any network call."""
     directory = Path(directory)
@@ -104,6 +129,7 @@ def _create_bundle(directory, secret_id, prefix, report, job_log_path=None):
                 pass
             controller_log = {"name": "controller.log", "sha256": hashlib.sha256(payload).hexdigest(),
                               "bytes": len(payload), "object": remote_base + "/controller.log"}
+    topology = _topology_context(directory, report)
     manifest = {
         "schema": SCHEMA,
         "created_at": now,
@@ -112,8 +138,8 @@ def _create_bundle(directory, secret_id, prefix, report, job_log_path=None):
         "cycle_status": cycle.get("status") if isinstance(cycle, dict) else None,
         "command": report.get("command"),
         "outcome": report.get("outcome"),
-        "transition_id": ((json.loads((directory / "state.json").read_text(encoding="utf-8"))
-                           if (directory / "state.json").is_file() else {}).get("transition") or {}).get("id"),
+        "transition_id": topology["transition"]["id"],
+        "topology": topology,
         "remote_base": remote_base,
         "files": entries,
         "controller_log": controller_log,

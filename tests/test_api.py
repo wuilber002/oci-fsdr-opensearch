@@ -26,6 +26,12 @@ class ApiTests(unittest.TestCase):
         self.assertNotIn("--execute", args)
         self.assertNotIn("--allow-recreate", args)
 
+    def test_doctor_is_an_available_non_mutating_api_command(self):
+        request = api.OperationRequest(command="doctor")
+        self.assertIn("doctor", api.COMMANDS)
+        self.assertNotIn("doctor", api.MUTATING)
+        self.assertIn("doctor", api.command_arguments(request))
+
     def test_internal_module_entry_point_invokes_cli(self):
         result = subprocess.run([sys.executable, "-m", "fsdr_opensearch.cli", "--config-help"],
                                 text=True, capture_output=True, check=False)

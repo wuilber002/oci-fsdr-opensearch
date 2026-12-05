@@ -140,6 +140,30 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "published")
         self.assertIn("/maintenance/", FakeCloud.instances[-1].uploaded[0][2])
 
+    @patch("fsdr_opensearch.evidence.Cloud", FakeCloud)
+    def test_manifest_records_password_free_topology_and_transition_context(self):
+        state = json.loads((self.directory / "state.json").read_text(encoding="utf-8"))
+        state.update(schema=3, followers=["a", "c"], transition={
+            "id": "transition-1", "mode": "switchover", "source": "b", "target": "c",
+            "target_cluster_ocid": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.cluster-c",
+            "recovery_members": ["a", "b"],
+        })
+        write_json(self.directory / "state.json", state)
+        stage_and_publish(self.directory, SECRET, "fsdr-evidence", "evidence", 20, {
+            "command": "reprotect", "outcome": "success", "clusters": {
+                "a": {"id": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.cluster-a", "display_name": "A"},
+                "b": {"id": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.cluster-b", "display_name": "B"},
+                "c": {"id": "ocid1.opensearchcluster.oc1.eu-frankfurt-1.cluster-c", "display_name": "C"},
+            },
+        })
+        manifest_upload = next(item[3] for item in FakeCloud.instances[-1].uploaded if item[2].endswith("/manifest.json"))
+        manifest = json.loads(manifest_upload)
+        self.assertEqual(manifest["topology"]["state_schema"], 3)
+        self.assertEqual(manifest["topology"]["followers"], ["a", "c"])
+        self.assertEqual(manifest["topology"]["transition"]["target"], "c")
+        self.assertEqual(len(manifest["topology"]["clusters"]), 3)
+        self.assertNotIn("pass", json.dumps(manifest))
+
 
 if __name__ == "__main__":
     unittest.main()

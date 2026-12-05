@@ -44,7 +44,7 @@ PRIVATE_KEY_FILE = Path(os.environ.get("FSDR_API_KEY_FILE", str(SECRET_DIRECTORY
 MONITOR_CACHE_LOCK = threading.RLock()
 
 COMMANDS = {
-    "discover", "precheck", "inventory", "readiness", "validate-switchover",
+    "discover", "doctor", "precheck", "inventory", "readiness", "validate-switchover",
     "validate-post-switchover", "status", "cleanup", "switchover", "failover", "reprotect",
 }
 MUTATING = {"switchover", "failover", "reprotect"}

@@ -34,6 +34,7 @@ a VM.
 Verificação rápida::
 
     podman ps --filter name=oci-opensearch-fsdr
+    /opt/oci-fsdr-opensearch/bin/fsdr-job.sh doctor
     /opt/oci-fsdr-opensearch/bin/fsdr-job.sh inventory
 
 Abra o dashboard local em ``https://127.0.0.1:1604``. Para acesso remoto, use

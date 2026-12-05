@@ -57,6 +57,20 @@ The read-only dashboard renders the planned stages, requirement LEDs and status
 explanations from this durable record. Explicit ``resume`` remains a separate
 recovery decision and is not advanced automatically.
 
+Topology diagnosis
+------------------
+
+Before a first inventory or after adding a follower, run ``doctor``. It performs
+only read operations and creates neither an inventory nor a DR cycle. The
+result contains a separate check for every declared cluster, so missing inbound/
+outbound CCR connections, unhealthy nodes, mismatched versions, missing roles,
+enabled auto-follow and duplicate endpoints can be corrected together::
+
+    /opt/oci-fsdr-opensearch/bin/fsdr-job.sh doctor
+
+The command exits non-zero when the topology is not ready. It is safe to run
+repeatedly and can be used as the preflight gate in deployment automation.
+
 Pre-validation
 --------------
 

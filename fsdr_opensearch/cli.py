@@ -14,7 +14,7 @@ from .cloud import (Cloud, default_state_dir, discover, ocid, topology_identity,
 from .core import (BusyError, Error, LOG, Store, archive, cluster_keys,
                    configure_logging, feedback, write_json)
 from .evidence import stage_and_publish
-from .operations import (inventory, precheck, reprotect, transition,
+from .operations import (doctor, inventory, precheck, reprotect, transition,
                          validate_post_switchover, validate_switchover)
 from .reporting import cleanup, raw_state, record_evidence, record_inventory_attempt, summary
 from .resilience import readiness
@@ -64,7 +64,7 @@ def parser():
     commands = root.add_subparsers(dest="command")
     reference = commands.add_parser("config-help", help="show configuration-file field reference")
     reference.add_argument("--json", action="store_true", help="emit the reference as JSON")
-    for name in ("discover", "precheck", "inventory", "readiness", "validate-switchover",
+    for name in ("discover", "doctor", "precheck", "inventory", "readiness", "validate-switchover",
                  "validate-post-switchover", "status", "cleanup", "switchover", "failover", "reprotect"):
         cmd = commands.add_parser(name)
         cmd.add_argument("secret_id", nargs="?", help="Secret OCID; may be obtained from --config")
@@ -307,7 +307,12 @@ def main(argv=None):
                     result = discovered
                 else:
                     cs = clients(cfg, credentials)
-                    if args.command == "precheck":
+                    if args.command == "doctor":
+                        feedback("Diagnosing cluster reachability, CCR aliases, roles, and safety prerequisites.")
+                        result = doctor(cfg, cs)
+                        outcome = "success" if result["ready"] else "failed"
+                        reason = None if result["ready"] else "doctor_prerequisites_unmet"
+                    elif args.command == "precheck":
                         feedback("Validating version, health, aliases, and CCR permissions.")
                         result = precheck(cfg, cs)
                     elif args.command == "inventory":
@@ -335,7 +340,11 @@ def main(argv=None):
                         result = reprotect(cfg, cs, store, parallelism=args.reprotect_parallelism)
                 retention = cleanup(directory, log_dir, args.retention_days)
                 LOG.debug("retention_result result=%s", retention)
-                finish(args, directory, result, cfg, started)
+                finish(args, directory, result, cfg, started,
+                       outcome if args.command == "doctor" else "success",
+                       reason if args.command == "doctor" else None)
+                if args.command == "doctor" and not result["ready"]:
+                    return 2
         return 0
     except BusyError:
         if getattr(args, "scheduled", False):
