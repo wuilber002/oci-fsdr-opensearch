@@ -17,7 +17,11 @@ inicia o fluxo. O formato combina a data UTC e o ID do job inicial, por
 exemplo ``dr-20261124T020415Z-9be15e83c51b``. Todas as execuções pertencentes
 ao ciclo são publicadas em um caminho único como
 ``<prefix>/cycles/<cycle-id>/executions/<UTC>-<uuid>/``. O manifesto contém
-hash SHA-256, tamanho e lista dos arquivos. O bundle contém:
+hash SHA-256, tamanho e lista dos arquivos, além do schema, topologia observada,
+primário, followers e alvo/recovery members congelados para a execução. Antes
+do upload, o controller valida o hash e o tamanho do ``bundle.tar.gz`` e de
+cada artefato interno contra esse manifesto. Um bundle corrompido permanece na
+outbox local e não é publicado. O bundle contém:
 
 * ``report.json`` com comando, resultado, fase, duração, RPO e inventário;
 * ``state.json`` com a fase, primário ativo, transição, checkpoints e escopo

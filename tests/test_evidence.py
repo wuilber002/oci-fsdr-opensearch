@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from fsdr_opensearch.core import write_json
-from fsdr_opensearch.evidence import stage_and_publish
+from fsdr_opensearch.evidence import publish_pending, stage_and_publish
 
 
 SECRET = "ocid1.vaultsecret.oc1.eu-frankfurt-1.aaaasecret"
@@ -163,6 +163,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(manifest["topology"]["transition"]["target"], "c")
         self.assertEqual(len(manifest["topology"]["clusters"]), 3)
         self.assertNotIn("pass", json.dumps(manifest))
+
+    @patch("fsdr_opensearch.evidence.Cloud", FailingCloud)
+    def test_refuses_to_publish_a_tampered_bundle(self):
+        result = stage_and_publish(self.directory, SECRET, "fsdr-evidence", "evidence", 20,
+                                   {"command": "inventory", "outcome": "success"})
+        self.assertEqual(result["status"], "pending")
+        manifest_path = next((self.directory / "evidence-outbox").glob("*.manifest.json"))
+        bundle_path = manifest_path.with_suffix("").with_suffix(".tar.gz")
+        bundle_path.write_bytes(b"tampered")
+        with patch("fsdr_opensearch.evidence.Cloud", FakeCloud):
+            retry = publish_pending(self.directory, SECRET, "fsdr-evidence", "evidence", 20)
+        self.assertEqual(retry["status"], "pending")
+        self.assertEqual(retry["pending"], 1)
+        self.assertEqual(FakeCloud.instances[-1].uploaded, [])
+        self.assertTrue(manifest_path.exists())
 
 
 if __name__ == "__main__":

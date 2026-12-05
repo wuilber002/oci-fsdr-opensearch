@@ -90,6 +90,48 @@ def _topology_context(directory, report):
     }
 
 
+def _bytes_digest(handle):
+    digest, size = hashlib.sha256(), 0
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+        size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _verify_bundle(manifest, bundle_path):
+    """Reject a damaged staged bundle before it can reach Object Storage."""
+    bundle = manifest.get("bundle")
+    report = manifest.get("report")
+    # Manifests queued by previous controller versions remain publishable. New
+    # manifests carry this stronger self-verification metadata.
+    if not isinstance(bundle, dict) or not isinstance(report, dict):
+        return
+    if _digest(bundle_path) != bundle.get("sha256") or bundle_path.stat().st_size != bundle.get("bytes"):
+        raise Error("Queued remote-evidence bundle integrity check failed")
+    expected = {"report.json": report}
+    expected.update({entry["name"]: entry for entry in manifest.get("files", [])
+                     if isinstance(entry, dict) and isinstance(entry.get("name"), str)})
+    controller_log = manifest.get("controller_log")
+    if controller_log:
+        expected[controller_log["name"]] = controller_log
+    try:
+        with tarfile.open(bundle_path, "r:gz") as archive:
+            members = [member for member in archive.getmembers() if member.isfile()]
+            names = [member.name for member in members]
+            if len(names) != len(set(names)) or set(names) != set(expected):
+                raise Error("Queued remote-evidence bundle contents do not match its manifest")
+            for member in members:
+                handle = archive.extractfile(member)
+                if handle is None:
+                    raise Error("Queued remote-evidence bundle contains an unreadable artifact")
+                digest, size = _bytes_digest(handle)
+                entry = expected[member.name]
+                if digest != entry.get("sha256") or size != entry.get("bytes"):
+                    raise Error("Queued remote-evidence artifact integrity check failed: {}".format(member.name))
+    except (tarfile.TarError, OSError) as exc:
+        raise Error("Queued remote-evidence bundle cannot be verified") from exc
+
+
 def _create_bundle(directory, secret_id, prefix, report, job_log_path=None):
     """Stage one immutable bundle locally before any network call."""
     directory = Path(directory)
@@ -150,6 +192,8 @@ def _create_bundle(directory, secret_id, prefix, report, job_log_path=None):
         ],
     }
     report_bytes = json.dumps(report, indent=2, ensure_ascii=False).encode("utf-8") + b"\n"
+    manifest["report"] = {"name": "report.json", "sha256": hashlib.sha256(report_bytes).hexdigest(),
+                          "bytes": len(report_bytes)}
     with tarfile.open(bundle, "w:gz") as archive:
         info = tarfile.TarInfo("report.json")
         info.size = len(report_bytes)
@@ -163,6 +207,8 @@ def _create_bundle(directory, secret_id, prefix, report, job_log_path=None):
         bundle.chmod(0o600)
     except OSError:
         pass
+    manifest["bundle"] = {"name": "bundle.tar.gz", "sha256": _digest(bundle),
+                          "bytes": bundle.stat().st_size}
     write_json(manifest_path, manifest)
     try:
         manifest_path.chmod(0o600)
@@ -186,6 +232,7 @@ def _publish_one(cloud, region, bucket, manifest_path):
     bundle_path = manifest_path.with_suffix("").with_suffix(".tar.gz")
     if not bundle_path.is_file() or bundle_path.is_symlink():
         raise Error("Queued remote-evidence bundle is missing: {}".format(bundle_path.name))
+    _verify_bundle(manifest, bundle_path)
     client, namespace = cloud.object_storage(region)
     base = manifest["remote_base"]
     payloads = [
