@@ -165,6 +165,9 @@ def finish(args, directory, result, cfg, started, outcome="success", reason=None
         record_inventory_attempt(directory, outcome, reason, (state or {}).get("inventory_at"), elapsed)
     clusters = {name: {"id": cluster["id"], "display_name": cluster["display_name"]}
                 for name, cluster in (cfg or {}).get("clusters", {}).items()}
+    # Keep this password-free map in the durable report so the Object Storage
+    # evidence manifest can identify the exact topology of this execution.
+    report["clusters"] = clusters
     structured_result = {"result": result, "clusters": clusters, "summary": report}
     if job_id:
         # The API captures this same stdout result separately from stderr. Keep

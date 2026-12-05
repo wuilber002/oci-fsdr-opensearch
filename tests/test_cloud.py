@@ -228,6 +228,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(response["result"]["ready"])
         self.assertEqual(response["result"]["topology"]["cluster_count"], 2)
+        self.assertEqual(set(response["summary"]["clusters"]), {"a", "b"})
         self.assertFalse((self.directory / "dr" / "state.json").exists())
 
     def test_cli_failover_with_source_oci_down_uses_cache_and_uses_fencing_attestation(self):
